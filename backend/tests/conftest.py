@@ -1,7 +1,11 @@
+import asyncio
 import os
+from pathlib import Path
 
 import asyncpg
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import text
 
 from driftwatch import db
@@ -16,15 +20,41 @@ TEST_DATABASE_URL = os.environ.get(
 )
 
 
-@pytest.fixture(scope="session")
-async def test_db():
-    """Create a fresh, empty test database once per test session."""
+def alembic_config(url: str) -> Config:
+    cfg = Config(str(Path(__file__).parent.parent / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    return cfg
+
+
+async def migrate(url: str, action: str, revision: str) -> None:
+    """Run an Alembic command. Alembic's async env.py calls asyncio.run() itself,
+    which cannot nest inside our running loop, so it runs in a worker thread."""
+    fn = getattr(command, action)
+    await asyncio.to_thread(fn, alembic_config(url), revision)
+
+
+async def create_database(name: str) -> None:
     admin = await asyncpg.connect(ADMIN_DSN)
     try:
-        await admin.execute(f'DROP DATABASE IF EXISTS "{TEST_DB_NAME}" WITH (FORCE)')
-        await admin.execute(f'CREATE DATABASE "{TEST_DB_NAME}"')
+        await admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        await admin.execute(f'CREATE DATABASE "{name}"')
     finally:
         await admin.close()
+
+
+@pytest.fixture
+async def scratch_db_url():
+    """A throwaway migrated-nothing database, for tests that run migrations themselves."""
+    name = "driftwatch_scratch"
+    await create_database(name)
+    yield f"postgresql+asyncpg://driftwatch:driftwatch@localhost:5433/{name}"
+
+
+@pytest.fixture(scope="session")
+async def test_db():
+    """Create a fresh test database and migrate it to head, once per test session."""
+    await create_database(TEST_DB_NAME)
+    await migrate(TEST_DATABASE_URL, "upgrade", "head")
     db.init_engine(TEST_DATABASE_URL)
     yield TEST_DATABASE_URL
     await db.get_engine().dispose()

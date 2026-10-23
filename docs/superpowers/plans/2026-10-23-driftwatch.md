@@ -103,8 +103,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Produces enums `JobKind(page|external)`, `JobStatus(pending|running|done|failed|dead|skipped)`, `CrawlStatus(running|finished|failed)`; models `Site`, `Crawl`, `Domain(host, next_allowed_fetch_at, delay_seconds)`, `Job(crawl_id, domain_id, url, normalized_url, path_key, kind, depth, status, available_at, lease_expires_at, worker_id, infra_attempts, site_attempts, claimed_at, finished_at)`. Constraints: `UNIQUE(crawl_id, normalized_url)`; partial unique index on `crawls(site_id) WHERE status='running'`; index on `jobs(domain_id, available_at) WHERE status='pending'`.
 
-- [ ] **Step 1:** tests `test_duplicate_normalized_url_rejected` (raw second insert raises `IntegrityError`); `test_one_running_crawl_per_site` (second running crawl for same site raises); `test_migration_upgrade_downgrade` (alembic up then down leaves no tables).
-- [ ] **Step 2:** run, expect FAIL. **Step 3:** implement models and migration. **Step 4:** run, expect PASS. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** tests `test_duplicate_normalized_url_rejected` (raw second insert raises `IntegrityError`); `test_one_running_crawl_per_site` (second running crawl for same site raises); `test_migration_upgrade_downgrade` (alembic up then down leaves no tables).
+- [x] **Step 2:** run, expect FAIL. **Step 3:** implement models and migration. **Step 4:** run, expect PASS. **Step 5:** Commit (ask owner).
 
 ### Task 1.2: Enqueue with database dedup
 
@@ -112,8 +112,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Produces `get_or_create_domain(session, host: str, default_delay: float) -> int`; `enqueue_job(session, *, crawl_id: int, domain_id: int, url: str, normalized_url: str, kind: JobKind, depth: int, path_key: str) -> int | None` (None on duplicate).
 
-- [ ] **Step 1:** tests `test_duplicate_returns_none`; `test_concurrent_enqueue_same_url_one_row` (50 tasks, each with its own session, same URL: exactly one non-None result and one row); `test_get_or_create_domain_concurrent` (20 tasks, one row, same id).
-- [ ] **Step 2-4:** fail, implement with `insert(...).on_conflict_do_nothing(...).returning(Job.id)` and `ON CONFLICT` upsert for domains, pass. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** tests `test_duplicate_returns_none`; `test_concurrent_enqueue_same_url_one_row` (50 tasks, each with its own session, same URL: exactly one non-None result and one row); `test_get_or_create_domain_concurrent` (20 tasks, one row, same id).
+- [x] **Step 2-4:** fail, implement with `insert(...).on_conflict_do_nothing(...).returning(Job.id)` and `ON CONFLICT` upsert for domains, pass. **Step 5:** Commit (ask owner).
 
 ### Task 1.3: Two-step claim (domain slot, then job)
 
@@ -121,8 +121,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Produces `ClaimedJob(id, crawl_id, domain_id, url, kind, depth, site_attempts)` and `claim_job(session, *, worker_id: str, lease_seconds: int) -> ClaimedJob | None`. One transaction: step 1 reserves the due domain (spec 5.2), step 2 claims one due pending job of it (`available_at <= now()`), sets `status=running`, `lease_expires_at`, `claimed_at`; if no job, roll back so the slot is not spent.
 
-- [ ] **Step 1:** tests: `test_returns_none_when_empty`; `test_no_double_claim_under_concurrency` (200 jobs over 20 domains, delay 0, 16 concurrent claimers loop until None: every job claimed exactly once); `test_domain_slot_spacing` (one domain, delay 0.2s, 5 jobs, 5 concurrent claimers: sorted `claimed_at` gaps all >= 0.18s); `test_fairness` (domain A 100 jobs, domain B 2 jobs: both B jobs are among the first 4 claims); `test_slot_not_spent_without_job` (domain with only future `available_at` jobs keeps its `next_allowed_fetch_at`); `test_claim_respects_available_at`.
-- [ ] **Step 2-4:** fail, implement the two statements, pass. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** tests: `test_returns_none_when_empty`; `test_no_double_claim_under_concurrency` (200 jobs over 20 domains, delay 0, 16 concurrent claimers loop until None: every job claimed exactly once); `test_domain_slot_spacing` (one domain, delay 0.2s, 5 jobs, 5 concurrent claimers: sorted `claimed_at` gaps all >= 0.18s); `test_fairness` (domain A 100 jobs, domain B 2 jobs: both B jobs are among the first 4 claims); `test_slot_not_spent_without_job` (domain with only future `available_at` jobs keeps its `next_allowed_fetch_at`); `test_claim_respects_available_at`.
+- [x] **Step 2-4:** fail, implement the two statements, pass. **Step 5:** Commit (ask owner).
 
 ### Task 1.4: Heartbeat, complete, reschedule (with fencing)
 
@@ -130,8 +130,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Produces `NewJob(url, normalized_url, kind, depth, path_key, domain_host)`; `heartbeat(session, job_id: int, worker_id: str, lease_seconds: int) -> bool`; `complete_job(session, job_id: int, worker_id: str, *, status: JobStatus, discovered: Sequence[NewJob] = ()) -> bool`; `reschedule_job(session, job_id: int, worker_id: str, *, delay_seconds: float) -> bool` (back to pending, `site_attempts + 1`). All three return False when the job is not `running` under that `worker_id` (fencing).
 
-- [ ] **Step 1:** tests: `test_heartbeat_extends_lease`; `test_heartbeat_false_after_lease_lost`; `test_zombie_cannot_complete_requeued_job` (worker A claims, lease expires, reaper requeues, B claims; A's `complete_job` returns False and B's still works); `test_complete_is_atomic_with_children` (raise after the statements but before commit: job still `running`, no children); `test_children_deduped_on_complete`.
-- [ ] **Step 2-4:** fail, implement (all conditional `UPDATE ... WHERE id AND worker_id AND status='running'`), pass. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** tests: `test_heartbeat_extends_lease`; `test_heartbeat_false_after_lease_lost`; `test_zombie_cannot_complete_requeued_job` (worker A claims, lease expires, reaper requeues, B claims; A's `complete_job` returns False and B's still works); `test_complete_is_atomic_with_children` (raise after the statements but before commit: job still `running`, no children); `test_children_deduped_on_complete`.
+- [x] **Step 2-4:** fail, implement (all conditional `UPDATE ... WHERE id AND worker_id AND status='running'`), pass. **Step 5:** Commit (ask owner).
 
 ### Task 1.5: Reaper (lease expiry, dead-letter)
 
@@ -139,8 +139,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Produces `ReapResult(requeued: int, dead: int)` and `reap_expired(session, *, max_infra_attempts: int) -> ReapResult` using `FOR UPDATE SKIP LOCKED` on expired running jobs.
 
-- [ ] **Step 1:** tests: `test_expired_requeued_with_attempt_incremented`; `test_dead_at_cap` (`infra_attempts` reaches 3 then status `dead`); `test_unexpired_untouched`; `test_two_concurrent_reapers_requeue_once` (attempt incremented exactly once).
-- [ ] **Step 2-4:** fail, implement, pass. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** tests: `test_expired_requeued_with_attempt_incremented`; `test_dead_at_cap` (`infra_attempts` reaches 3 then status `dead`); `test_unexpired_untouched`; `test_two_concurrent_reapers_requeue_once` (attempt incremented exactly once).
+- [x] **Step 2-4:** fail, implement, pass. **Step 5:** Commit (ask owner).
 
 ### Task 1.6: Crawl completion and sweeper
 
@@ -148,8 +148,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Produces `finalize_if_idle(session, crawl_id: int) -> bool` and `finalize_idle_crawls(session) -> list[int]`, using `UPDATE crawls SET status='finished', finished_at=now() WHERE id=? AND status='running' AND NOT EXISTS (open jobs)`. Open = `pending` or `running`.
 
-- [ ] **Step 1:** tests: `test_not_finalized_with_open_jobs`; `test_terminal_states_all_count` (done, failed, dead, skipped); `test_exactly_one_finalizer` (10 concurrent `finalize_if_idle`: exactly one True); `test_concurrent_last_two_completions_then_sweep` (two workers complete the last two jobs simultaneously; after `finalize_idle_crawls` the crawl is finished once).
-- [ ] **Step 2-4:** fail, implement, pass. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** tests: `test_not_finalized_with_open_jobs`; `test_terminal_states_all_count` (done, failed, dead, skipped); `test_exactly_one_finalizer` (10 concurrent `finalize_if_idle`: exactly one True); `test_concurrent_last_two_completions_then_sweep` (two workers complete the last two jobs simultaneously; after `finalize_idle_crawls` the crawl is finished once).
+- [x] **Step 2-4:** fail, implement, pass. **Step 5:** Commit (ask owner).
 
 ### Task 1.7: Queue demo and concurrency primer part 1
 
@@ -157,8 +157,8 @@ Teaching: `docs/concurrency-notes.md` part 1 (event loop, tasks, `gather`, why `
 
 **Interfaces:** Consumes Tasks 1.2-1.6. Produces `async def run_demo(jobs: int, workers: int, kill_after: float | None, lease_seconds: int = 3) -> DemoSummary(done: int, duplicates: int, requeued: int)`. Workers are async loops with a fake handler (`await asyncio.sleep(random)`); the "crash" cancels one worker task without releasing its job.
 
-- [ ] **Step 1:** test `test_demo_completes_despite_crashed_worker` (jobs=30, workers=4, kill_after=0.5: `done == 30`, `duplicates == 0`, `requeued >= 1`).
-- [ ] **Step 2-4:** fail, implement demo with a per-second progress line and `python -m` entry; write notes part 1; pass. **Step 5:** Commit (ask owner).
+- [x] **Step 1:** test `test_demo_completes_despite_crashed_worker` (jobs=30, workers=4, kill_after=0.5: `done == 30`, `duplicates == 0`, `requeued >= 1`).
+- [x] **Step 2-4:** fail, implement demo with a per-second progress line and `python -m` entry; write notes part 1; pass. **Step 5:** Commit (ask owner).
 
 ---
 
