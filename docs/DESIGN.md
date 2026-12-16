@@ -135,3 +135,38 @@ If step 2 finds nothing, roll back so the slot is not spent.
 - A second instance on another port plays the external site (another port means another site, since scope is `host:port`).
 
 **Trade-offs:** the fixture only contains the problems we thought of, so passing it proves the crawler handles *those* cases, not the whole web. The manifest has to be kept in step with the site by hand (the tag test catches a missing entry, not a wrong detail such as a hop count; per-route tests cover those). Slowness is not in the manifest: it is judged against a page's own history (Phase 7), which `/slow?ms=N` lets tests construct.
+
+## D9. URL normalization rules (Phase 3)
+
+**Decision:** every URL goes through `normalize_url` before it is deduplicated, admitted or fetched. The normalized string is the dedup key (D4), so these rules define "the same page". The parametrized cases in `tests/crawl/test_normalize.py` are the executable version of this list.
+
+| Rule | Why |
+|---|---|
+| Lower-case scheme and host; path left alone | Hosts are case-insensitive (DNS); paths are case-sensitive on most servers, so `/A` and `/a` may differ. |
+| Drop the port if it is the scheme's default (80, 443) | `http://e.com:80/` and `http://e.com/` are the same request. |
+| Drop the fragment | Browsers never send `#...` to the server; `/a#x` and `/a#y` are one fetch. |
+| Sort query pairs by key, keeping the order of repeated keys | `?b=2&a=1` and `?a=1&b=2` are the same to nearly every server. Repeated keys (`?a=2&a=1`) may be read as an ordered list, so their order is kept (stable sort). |
+| Strip `utm_*`, `gclid`, `fbclid` (any case) | Tracking tags change the URL, not the page. Without this, every newsletter link is a "new" page. |
+| Drop empty pairs (`&&`), and `?` with nothing after it | They carry no information. Empty values (`?a=`) are kept: `a` present but empty can differ from `a` absent. |
+| Remove a trailing slash, except on `/` | See trade-off below. |
+| Resolve `.` and `..` segments | `/a/./b/../c` is `/a/c` to every server. |
+| Canonical percent-encoding: decode unreserved (`%7E` → `~`), upper-case other escapes (`%2f` → `%2F`), encode unsafe characters as UTF-8 (`é` → `%C3%A9`) | RFC 3986 says these spellings are equivalent. Reserved escapes stay encoded because `/a%2Fb` (one segment) and `/a/b` (two) are different paths. |
+| Reject anything not http(s) (`mailto:`, `tel:`, `javascript:`, `data:`, `ftp:`), URLs with credentials, unparseable URLs | Nothing to fetch, or (credentials) nothing we should ever store or send. |
+
+Every rule is idempotent: `normalize(normalize(u)) == normalize(u)` is tested over all cases, so a URL stored in the database normalizes to itself.
+
+**The trailing-slash trade-off:** strictly, `/about/` and `/about` are different URLs, and a server may serve different pages. In practice almost every site serves the same page or redirects one to the other. Treating them as one avoids fetching (and reporting findings on) every page twice. The cost: on the rare site where they differ, we only check one of them. Because redirects go through the same normalization (Phase 5), a site that redirects `/about` → `/about/` maps to one job, not a redirect loop.
+
+**Alternatives:** a library (`url-normalize`, `w3lib`), or fewer rules. A library hides the decisions we need to defend in an interview; fewer rules mean duplicate fetches. We do not lower-case paths, remove `index.html` or `www.`, or decode `+` in queries: each can change which resource is served.
+
+## D10. Crawl-trap protection, and why the counts come from the database (Phase 3)
+
+**Decision:** before a discovered URL is enqueued, `admit()` checks it against five limits. Three only need the URL (`check_static`): depth > `max_depth` (10 hops), length > `max_url_length` (2000), or any path segment appearing 3+ times (`a/b/a/b/a/b`). Two need to know what the crawl already holds, and are counted in the `jobs` table: more than `max_query_variants` (20) distinct query strings on one path, or the crawl reaching `max_pages` (500) jobs. Hitting the page cap sets `crawls.capped = true`.
+
+**Why each rule:** a trap is a site that generates URLs forever. Each rule bounds one way of doing that: a calendar's "next month" link grows depth (`test_calendar_trap_stopped_by_depth`: exactly 11 rows, not infinity); relative links on a misconfigured page grow repeating paths; faceted search grows query combinations; anything else is caught by the page cap. `capped` matters later: a capped crawl did not see the whole site, so comparison must not call unreached pages "fixed" (spec 5.9).
+
+**Why the database, not memory:** several worker processes add jobs to the same crawl. A per-process counter sees only its own inserts and would let N workers each add 500 pages. The jobs table already holds every URL of the crawl (it is the dedup set, D4), so one aggregate query over it answers all three questions: how many jobs, how many query variants of this path, and is this URL already queued. A URL already queued is admitted, because it is a duplicate that `ON CONFLICT DO NOTHING` absorbs, not a new page. Counting it against the cap would wrongly mark the crawl capped.
+
+**Trade-off (soft caps):** admission reads counts, then the caller inserts. Two workers completing pages at the same moment can both read 499 and both insert, so a crawl can end slightly over 500. It is bounded: by about one page's links per concurrent worker. Making it exact would need every enqueue to lock the crawl row, which serializes all completions of a crawl (the same reason D7 rejects a counter on the crawl row). These caps protect us from infinity, not from 503, so soft is the right price. Inside one transaction the counts do include its own earlier uncommitted inserts, so one page with 1,000 links cannot blow through the cap on its own.
+
+**Alternatives:** a Bloom filter or in-memory set per crawl (per-process, lost on crash); pattern-matching known traps like calendars (fragile, and every site's calendar looks different).

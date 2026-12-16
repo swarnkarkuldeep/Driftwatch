@@ -78,6 +78,10 @@ class Crawl(Base):
     status: Mapped[CrawlStatus] = mapped_column(_enum(CrawlStatus))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # True once admission refused a URL because the crawl hit max_pages. A capped
+    # crawl did not see the whole site, so comparison must not treat pages it
+    # never reached as fixed (spec 5.9).
+    capped: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 class Domain(Base):

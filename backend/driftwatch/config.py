@@ -24,6 +24,13 @@ class Settings(BaseSettings):
 
     user_agent: str = "Driftwatch/0.1 (website monitor; student project)"
 
+    # Crawl-trap limits (DESIGN D10). Each bounds how many URLs one crawl can
+    # generate, whatever the site does.
+    max_depth: int = 10  # link hops from the seed
+    max_url_length: int = 2000
+    max_pages: int = 500  # jobs per crawl
+    max_query_variants: int = 20  # distinct query strings per path
+
     @property
     def max_fetch_budget_seconds(self) -> float:
         """Worst-case wall time for one job's fetching, retries and backoff included."""

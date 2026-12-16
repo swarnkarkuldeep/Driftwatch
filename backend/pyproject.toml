@@ -8,6 +8,7 @@ dependencies = [
     "asyncpg>=0.29",
     "alembic>=1.13",
     "pydantic-settings>=2.2",
+    "selectolax>=1.0.2",
 ]
 
 [dependency-groups]
