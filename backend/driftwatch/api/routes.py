@@ -14,7 +14,7 @@ from driftwatch.config import Settings
 from driftwatch.crawl.normalize import normalize_url
 from driftwatch.db import async_session
 from driftwatch.debug import dump_tasks
-from driftwatch.scheduler import add_site, trigger_now
+from driftwatch.scheduler import add_site, delete_site, trigger_now
 
 router = APIRouter()
 
@@ -124,6 +124,15 @@ async def update_site(site_id: int, body: SiteUpdate, session: AsyncSession = De
         await session.execute(text(f"UPDATE sites SET {assignments} WHERE id = :id"), changes | {"id": site_id})
         await session.commit()
     return _site_out(await _site_or_404(session, site_id))
+
+
+@router.delete("/sites/{site_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_site(site_id: int, session: AsyncSession = Depends(get_session)) -> Response:
+    """Delete a site with all its crawls and findings; a running crawl is cancelled first (D29)."""
+    if not await delete_site(session, site_id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no site {site_id}")
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/sites/{site_id}/trigger")

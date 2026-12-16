@@ -36,6 +36,14 @@ flowchart LR
 - **Exactly one crawl per site.** A partial unique index allows one running crawl per site, so any number of schedulers, or a "Crawl now" click, cannot start a duplicate (D23).
 - **Findings are compared** with the previous crawl. "Fixed" needs evidence: a page that was not re-checked never counts as fixed (D21).
 
+## Running locally
+
+Driftwatch is a single-user tool with no login. It is meant to run on your own machine, and it must not be exposed to the internet as it is: anyone who can reach the dashboard or the API can add, change and delete sites, and start crawls of any address.
+
+- Every port Compose publishes is bound to `127.0.0.1`, so other devices on your network can't reach the dashboard, the API or the database.
+- The default Postgres password (`driftwatch`) is for local use only. To use your own, copy `.env.example` to `.env` (git-ignored) and change it *before* the first `docker compose up`; Postgres only sets it when it creates its data volume.
+- No secrets are stored in this repository.
+
 ## Run it
 
 You need Docker.
@@ -53,6 +61,8 @@ curl.exe -X POST "http://localhost:8800/__mutate?fix=broken-link"
 ```
 
 Run more workers with `docker compose up --scale worker=3`. They coordinate only through Postgres.
+
+To stop monitoring a site, use **Delete** on its row or its page. That removes the site with all its crawl history and findings, and stops a crawl that is running (D29). Each site keeps its newest 10 finished crawls; older ones are pruned automatically (`KEEP_LAST_N_CRAWLS_PER_SITE`, D30).
 
 ## Develop
 
@@ -124,8 +134,10 @@ All pages are on one domain, so claims serialize on that domain's row (D3), and 
 | How do you stop two schedulers from starting the same crawl? | D23 |
 | Why SSE by polling, and not WebSockets or LISTEN/NOTIFY? | D24 |
 | How was the benchmark done, and what limits throughput? | D27 |
+| How do you delete a site while a worker is mid-fetch on it? | D29 |
+| How do you prune history without breaking the comparison? | D30 |
 | What doesn't it do? | D28 |
 
 ## Known limitations
 
-No JavaScript rendering, one Postgres, old crawl rows are never pruned, and SSE progress polls the database. The full list, with reasons, is in D28.
+No JavaScript rendering, one Postgres, no login (local use only), and SSE progress polls the database. The full list, with reasons, is in D28.

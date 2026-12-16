@@ -49,6 +49,7 @@ from driftwatch.queue.claim import ClaimedJob, claim_job
 from driftwatch.queue.completion import finalize_idle_crawls, finalize_if_idle
 from driftwatch.queue.enqueue import enqueue_job, get_or_create_domain
 from driftwatch.queue.lease import complete_job, heartbeat, release_job, reschedule_job
+from driftwatch.queue.prune import prune_old_crawls
 from driftwatch.queue.reaper import reap_expired
 from driftwatch.scheduler import run_scheduler, start_crawl  # noqa: F401 (start_crawl re-exported)
 
@@ -428,7 +429,9 @@ async def _claim_loop(ctx: WorkerContext, loop_id: str, stop: asyncio.Event) -> 
 
 
 async def _maintenance(settings: Settings, stop: asyncio.Event) -> None:
-    """Every worker process reaps and sweeps; SKIP LOCKED and conditional updates make that safe."""
+    """Every worker process reaps, sweeps and prunes; SKIP LOCKED and conditional updates make
+    that safe, and two processes pruning at once just delete the same rows (the second waits, then
+    finds them gone)."""
     interval = min(settings.heartbeat_seconds, 5.0)
     while not stop.is_set():
         await _sleep_unless_stopped(stop, interval)
@@ -441,6 +444,12 @@ async def _maintenance(settings: Settings, stop: asyncio.Event) -> None:
                 await session.commit()
             if reaped.requeued or reaped.dead or finished:
                 log.info("reaper: requeued %d, dead %d; finished crawls %s", reaped.requeued, reaped.dead, finished)
+            # Its own short transaction, so a large cascade never holds up the reaper (D30).
+            async with async_session() as session:
+                pruned = await prune_old_crawls(session, keep=settings.keep_last_n_crawls_per_site)
+                await session.commit()
+            if pruned:
+                log.info("pruned %d old crawls", pruned)
         except Exception:
             log.exception("maintenance pass failed; retrying next interval")
 

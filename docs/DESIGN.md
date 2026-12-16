@@ -496,11 +496,77 @@ RETURNING id
 
 ## D28. Known limitations (Phase 11)
 
-- **No pruning.** Crawl rows (jobs, page results, findings, snapshots) are kept forever; the owner chose this. A real deployment would keep the last N crawls per site, or summarize older ones. Indexes are per crawl, so growth slows nothing until disk does.
+- **Pruning is by count, not size.** Each site keeps its newest N finished crawls (D30, added after this list was written). There is no size cap: a site crawled often with large pages still grows until its oldest crawls fall out of the window.
 - **No JavaScript rendering.** Pages are parsed as served; content built by client-side scripts is invisible. Rendering would need a headless browser per worker: much more CPU and memory, and a new failure class.
 - **One Postgres.** The queue, rate limits and results share one database. It is the coordination point by design (D1), and also the single point of failure and the throughput ceiling. Scaling out would partition by domain.
 - **SSE by polling.** Each open progress stream runs two counts a second (D24). Fine for one user; many viewers would need one shared LISTEN/NOTIFY listener.
 - **robots.txt on 5xx.** A transient robots failure (5xx, timeout, 429) re-queues the job; after `max_site_retries` failures the crawl proceeds as if allowed, rather than stall a site forever. RFC 9309 suggests treating a long-unreachable robots.txt as "disallow all"; we chose availability, and the choice is in one place (`crawl/robots.py`).
-- **Single user.** No accounts or auth; the API trusts whoever can reach it. Keep it on localhost or behind your own auth.
+- **Single user.** No accounts or auth; the API trusts whoever can reach it. It is local-only by design (D31).
 - **Throughput per domain** is bounded by one claim at a time per domain (D27), which is intended: politeness first.
 - **Scheduling precision.** A crawl can start up to one scheduler interval (30 s) late, and intervals count from the start of the previous crawl (D23).
+
+## D29. Deleting a site: cancel, then cascade, in one transaction
+
+**Decision:** `DELETE /api/sites/{id}` (204, or 404) calls `delete_site(session, site_id)` (`scheduler.py`). Everything happens in one transaction:
+1. `SELECT … FROM sites WHERE id = :id FOR UPDATE`. A missing row means 404. The lock is what serializes the delete against the scheduler (below).
+2. Cancel the site's running crawl: its pending jobs become `dead`, and the crawl becomes `failed`.
+3. `DELETE FROM sites WHERE id = :id`. Foreign keys cascade: sites → crawls, content_snapshots; crawls → jobs, page_results, findings, ssl_checks, content_snapshots. `jobs.domain_id → domains` is `NO ACTION`, so domain rows, which hold the rate-limit slot and the robots.txt cache and are shared between sites, are never touched.
+
+The dashboard shows a Delete button on each overview row and on the site page. A confirmation dialog says the crawl history and findings go too, and that a running crawl is stopped.
+
+**Why one transaction:** other transactions see the whole site or none of it, so there is no half-deleted state to clean up after a crash. Step 2 is invisible outside the transaction. It's kept because it states the intent and costs nothing; the real protection is that the job rows disappear atomically at commit.
+
+**A worker mid-fetch** on one of the site's jobs is fenced out (D5):
+- **Delete commits first:** the worker's `heartbeat` and `complete_job` find no running job owned by it and return `False`. The worker adds its page result and content only after `complete_job` succeeds (D14), so it writes nothing. Tested: `test_delete_during_running_crawl_fences_out_the_worker`.
+- **The worker's write commits first:** the delete waits on the row locks the worker's transaction holds, then cascades those rows away. Tested: `test_delete_waits_for_a_worker_already_writing_then_removes_its_rows`.
+
+Both tests check that no row of the site remains in any table.
+
+**The scheduler race:** the scheduler's due check is a snapshot, so it can see a site that a not-yet-committed delete is removing.
+- **Before:** its `INSERT … SELECT` then waited on the foreign-key check, and failed with a foreign-key violation once the delete committed. That error rolled back the whole scheduler tick, *other sites' new crawls included*. The race test reproduced this before the fix.
+- **Fix:** the insert's `SELECT` now takes `FOR KEY SHARE OF s`. It waits for the delete; Postgres then re-checks the row, finds it gone, and selects nothing. That site is skipped and the tick goes on.
+- `FOR KEY SHARE` doesn't conflict with editing a site's schedule (`FOR NO KEY UPDATE`), only with deleting it.
+
+**Alternatives:**
+- A soft delete (a `deleted_at` column): every query would have to filter on it, and the data stays.
+- Hand-written per-table deletes: the cascades already describe ownership, and a manual list drifts when a table is added.
+- Cancelling and then deleting in two transactions: it leaves a window where a cancelled site still exists.
+
+**Trade-offs:** deleting a site with a long history is one large transaction. That's fine at local scale, and pruning (D30) bounds it.
+
+## D30. Pruning: keep the newest N finished crawls per site
+
+**Decision:** the maintenance loop that already runs in every worker process (reaper and sweeper) also calls `prune_old_crawls(session, keep=settings.keep_last_n_crawls_per_site)`, default 10. It runs in its own short transaction, so a large cascade never holds up the reaper. One statement:
+
+```sql
+DELETE FROM crawls c
+ USING (SELECT id, row_number() OVER (PARTITION BY site_id ORDER BY id DESC) AS newest
+          FROM crawls WHERE status = 'finished') ranked
+ WHERE c.id = ranked.id AND ranked.newest > :keep
+```
+
+The cascade removes each pruned crawl's jobs, results, findings, SSL checks and snapshots. Running crawls are never ranked, so never touched. The setting refuses values below 2 (`Settings` validation, and the function itself).
+
+**Why at least 2 is enough:** the comparison (D21) reads only the previous finished crawl. Carried findings (unverified, fixed) are *copied into each crawl's own rows*, so nothing older is ever needed. `test_comparison_survives_pruning_of_the_crawl_that_found_it` deletes the crawl that found a problem, and the problem is still reported as fixed two crawls later. That copy-forward design (D21) is what makes pruning safe.
+
+**Effect on slowness detection:** the baseline (D18) uses up to 20 healthy samples of a page from earlier crawls. With N = 10 it gets at most 9, still above its minimum of 5. Raise N for longer baselines.
+
+**Concurrency:** several worker processes may prune at once. The second waits on the first's row locks, then finds those rows gone, which is a no-op. A crawl that finishes while pruning runs is either ranked or not, and both are correct.
+
+**Alternatives:** delete by age (a site crawled weekly and one crawled hourly need different ages); a size cap (D28; harder to explain and to keep the comparison safe); a separate cleanup process (one more thing to run).
+
+**Trade-offs:** trend charts show only the kept crawls. A deleted crawl's content snapshots go too, but each crawl has its own snapshot of every page it fetched, so the latest text is always kept.
+
+## D31. Local only: localhost ports, no secrets in the repo
+
+**Decision:** Driftwatch is a single-user tool for your own machine (README, "Running locally").
+- **Every port Compose publishes is bound to `127.0.0.1`** (dashboard 8080, API 8000, Postgres 5433, fixture 8800), so other devices on the network can't reach them. Docker otherwise publishes on all interfaces, and Docker's own firewall rules can bypass the host firewall.
+- **Credentials come from `.env`** (git-ignored), with `.env.example` as the template. Compose interpolates `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB`, and builds the services' `DATABASE_URL` from them. The backend reads the same repo-root `.env` (`env_file=("../.env", ".env")`). The defaults (`driftwatch`/`driftwatch`) remain so a fresh clone runs. They are documented as local-only.
+- **A sweep of the working tree and the full git history** found no secrets: no key files and no tokens, only that local default password.
+
+**Why not a login:** a login is the first step towards running it as a service, which the owner ruled out. Binding to localhost removes the network exposure, which is the realistic risk for a laptop tool.
+
+**Trade-offs:**
+- To reach the dashboard from another device you'd have to change the binding yourself, deliberately.
+- Changing the password in `.env` after Postgres has created its volume has no effect until the volume is recreated, as `.env.example` warns.
+- The test suite reads `TEST_ADMIN_DSN` and `TEST_DATABASE_URL` from the shell, not from `.env`.

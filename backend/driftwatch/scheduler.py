@@ -13,6 +13,12 @@ Duplicate-free without any lock of our own:
 - Sites are taken in id order, so concurrent schedulers queue on the same rows
   in the same order and cannot deadlock.
 The crawl and its seed job are inserted in the same transaction.
+
+A site being deleted (D29): the insert locks the site row FOR KEY SHARE. If a
+delete holds it, the insert waits; when the delete commits, Postgres re-checks
+the row, finds it gone, and the insert selects nothing. The site is skipped and
+the rest of the tick goes on. (Without the lock, the foreign-key check would
+fail instead and roll back the whole tick, other sites' crawls included.)
 """
 
 import asyncio
@@ -45,6 +51,7 @@ _START = text(
     INSERT INTO crawls (site_id, status, internal_netlocs)
     SELECT s.id, 'running', ARRAY[:netloc] FROM sites s
      WHERE s.id = :site AND (:force OR ({_DUE}))
+       FOR KEY SHARE OF s
     ON CONFLICT (site_id) WHERE status = 'running' DO NOTHING
     RETURNING id
     """
@@ -66,6 +73,38 @@ async def add_site(
     session.add(site)
     await session.flush()
     return site
+
+
+async def delete_site(session: AsyncSession, site_id: int) -> bool:
+    """Delete a site and everything it owns, cancelling a running crawl first (D29).
+    False if there is no such site. Does not commit: the caller commits once, so
+    every other transaction sees either the whole site or none of it.
+
+    1. Lock the site row (FOR UPDATE). A scheduler or "crawl now" inserting a crawl
+       for it takes a KEY SHARE lock on the same row and waits; after we commit it
+       finds the row gone and inserts nothing (see _START).
+    2. Cancel its running crawl: pending jobs become dead, so no worker claims them,
+       and the crawl is marked failed. Invisible to others (same transaction), but it
+       states the intent, and holding these job rows makes a concurrent claim skip them.
+    3. Delete the site row. Foreign keys cascade: sites -> crawls, content_snapshots;
+       crawls -> jobs, page_results, findings, ssl_checks, content_snapshots. Domain
+       rows (rate limits, robots.txt cache) are shared between sites and stay.
+
+    A worker mid-fetch on one of its jobs is fenced out: its complete_job finds no
+    running job owned by it and returns False, and it writes nothing (D14).
+    """
+    locked = (await session.execute(
+        text("SELECT id FROM sites WHERE id = :s FOR UPDATE"), {"s": site_id})).scalar_one_or_none()
+    if locked is None:
+        return False
+    await session.execute(text(
+        "UPDATE jobs SET status = 'dead', lease_expires_at = NULL WHERE status = 'pending' AND crawl_id IN "
+        "(SELECT id FROM crawls WHERE site_id = :s AND status = 'running')"), {"s": site_id})
+    await session.execute(text(
+        "UPDATE crawls SET status = 'failed', finished_at = clock_timestamp() "
+        "WHERE site_id = :s AND status = 'running'"), {"s": site_id})
+    await session.execute(text("DELETE FROM sites WHERE id = :s"), {"s": site_id})
+    return True
 
 
 async def _start(session: AsyncSession, site_id: int, settings: Settings, *, force: bool) -> int | None:

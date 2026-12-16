@@ -31,3 +31,12 @@ def test_heartbeat_must_be_less_than_half_lease():
 async def test_db_roundtrip(session):
     result = await session.execute(text("SELECT 1"))
     assert result.scalar_one() == 1
+
+
+def test_settings_read_the_repo_root_env_file(tmp_path, monkeypatch):
+    # One .env at the repo root serves docker compose and the backend run from backend/.
+    (tmp_path / "backend").mkdir()
+    (tmp_path / ".env").write_text("DATABASE_URL=postgresql+asyncpg://me:pw@localhost:5433/mine\n")
+    monkeypatch.chdir(tmp_path / "backend")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert Settings().database_url == "postgresql+asyncpg://me:pw@localhost:5433/mine"

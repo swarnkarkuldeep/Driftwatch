@@ -1,11 +1,12 @@
 import { useState } from "react";
 import { api } from "../api/client";
 import { STATUSES, type FindingStatus, type SiteOverview } from "../api/types";
+import { DeleteSiteDialog } from "../components/DeleteSiteDialog";
 import { Icon } from "../components/Icon";
 import { LineChart } from "../components/LineChart";
 import { LiveCrawl } from "../components/LiveCrawl";
 import { Waterline } from "../components/Waterline";
-import { HarbourPanel, healthWord, Notice, Panel, StatusBadge } from "../components/ui";
+import { Button, HarbourPanel, healthWord, Notice, Panel, StatusBadge } from "../components/ui";
 import { countByStatus, findingLabel, flattenGroups, groupFindings } from "../lib/findings";
 import { hrefs } from "../lib/router";
 import { formatDate, formatInterval, formatRelativeTime } from "../lib/time";
@@ -14,6 +15,7 @@ import { useApi } from "../lib/useApi";
 export function SiteDetail({ site, reloadSites }: { site: SiteOverview; reloadSites: () => void }) {
   const [crawlId, setCrawlId] = useState<number | undefined>(undefined);
   const [filter, setFilter] = useState<FindingStatus | "all">("all");
+  const [removing, setRemoving] = useState(false);
   const findings = useApi(() => api.findings(site.id, crawlId), [site.id, crawlId, site.last_crawl?.id]);
   const trends = useApi(() => api.trends(site.id), [site.id, site.last_crawl?.id]);
   const shownCrawl = findings.data?.crawl_id ?? null;
@@ -32,13 +34,20 @@ export function SiteDetail({ site, reloadSites }: { site: SiteOverview; reloadSi
         <Icon name="back" className="size-4" /> All sites
       </a>
       <div className="mb-6">
-        <h1 className="m-0 text-3xl font-semibold tracking-tight">{site.name}</h1>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <h1 className="m-0 text-3xl font-semibold tracking-tight">{site.name}</h1>
+          <Button icon="trash" onClick={() => setRemoving(true)}>Delete site</Button>
+        </div>
         <p className="mt-2 text-sm text-muted">
           <span className="font-mono">{site.url}</span>
           <span className="mx-2">/</span>{site.enabled ? formatInterval(site.interval_hours) : "Schedule paused"}
           {site.last_crawl && <><span className="mx-2">/</span>last crawled {formatRelativeTime(site.last_crawl.started_at)}</>}
         </p>
       </div>
+
+      <DeleteSiteDialog site={site} open={removing} crawling={site.running_crawl_id !== null}
+        onClose={() => setRemoving(false)}
+        onDeleted={() => { setRemoving(false); window.location.hash = hrefs.overview(); reloadSites(); }} />
 
       {site.running_crawl_id !== null && (
         <div className="mb-6"><LiveCrawl crawlId={site.running_crawl_id} onFinished={() => { setCrawlId(undefined); reloadSites(); }} /></div>

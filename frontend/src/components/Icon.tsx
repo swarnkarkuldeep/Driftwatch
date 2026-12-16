@@ -11,6 +11,7 @@ const PATHS = {
   menu: "M3.5 6h13M3.5 10h13M3.5 14h13",
   close: "M5 5l10 10M15 5 5 15",
   pulse: "M2.5 10h3.5l2-5 4 10 2-5h3.5",
+  trash: "M4 6h12M8 6V4h4v2M5.5 6l.8 10h7.4l.8-10M8.5 9v4.5M11.5 9v4.5",
 } as const;
 
 export function Icon({ name, className = "size-5" }: { name: keyof typeof PATHS; className?: string }) {

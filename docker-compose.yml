@@ -2,6 +2,10 @@
 # (which also schedules crawls), the dashboard on http://localhost:8080 and the
 # fixture site to crawl.
 # `docker compose up -d db` runs only Postgres, for local development and tests.
+#
+# Local use only: every port is published on 127.0.0.1, so nothing is reachable
+# from other machines on your network. Credentials come from .env (copy
+# .env.example); the defaults below are for local use only.
 
 x-backend: &backend
   build:
@@ -9,22 +13,24 @@ x-backend: &backend
     dockerfile: backend/Dockerfile
   image: driftwatch-backend
   environment:
-    DATABASE_URL: postgresql+asyncpg://driftwatch:driftwatch@db:5432/driftwatch
+    DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-driftwatch}:${POSTGRES_PASSWORD:-driftwatch}@db:5432/${POSTGRES_DB:-driftwatch}
+    KEEP_LAST_N_CRAWLS_PER_SITE: ${KEEP_LAST_N_CRAWLS_PER_SITE:-10}
 
 services:
   db:
     image: postgres:16
     environment:
-      POSTGRES_USER: driftwatch
-      POSTGRES_PASSWORD: driftwatch
-      POSTGRES_DB: driftwatch
+      POSTGRES_USER: ${POSTGRES_USER:-driftwatch}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-driftwatch}
+      POSTGRES_DB: ${POSTGRES_DB:-driftwatch}
     ports:
-      # 5433 on the host so a local Postgres on 5432 doesn't collide.
-      - "5433:5432"
+      # Host port 5433, so a local Postgres on 5432 doesn't collide; localhost only.
+      - "127.0.0.1:5433:5432"
     volumes:
       - dbdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U driftwatch"]
+      # Runs inside the container, which has POSTGRES_USER set.
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\""]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -39,7 +45,7 @@ services:
     <<: *backend
     command: ["uvicorn", "--factory", "driftwatch.api.main:create_app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     depends_on:
       migrate: { condition: service_completed_successfully }
 
@@ -54,7 +60,7 @@ services:
   frontend:
     build: ./frontend
     ports:
-      - "8080:80"
+      - "127.0.0.1:8080:80"
     depends_on:
       - api
 
@@ -63,7 +69,7 @@ services:
     command: ["python", "-m", "fixture_site", "--host", "0.0.0.0", "--port", "8800",
               "--external-base", "http://fixture-external:8801"]
     ports:
-      - "8800:8800"
+      - "127.0.0.1:8800:8800"
 
   fixture-external:
     <<: *backend

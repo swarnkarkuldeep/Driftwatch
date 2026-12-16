@@ -2,6 +2,7 @@ import { useState } from "react";
 import { api } from "../api/client";
 import type { SiteOverview, TrendPoint } from "../api/types";
 import { Icon } from "../components/Icon";
+import { DeleteSiteDialog } from "../components/DeleteSiteDialog";
 import { SiteDialog } from "../components/SiteDialog";
 import { Waterline } from "../components/Waterline";
 import { Button, HarbourPanel, healthWord, Notice } from "../components/ui";
@@ -11,6 +12,7 @@ import { useApi } from "../lib/useApi";
 
 export function Overview({ sites, reload }: { sites: SiteOverview[]; reload: () => void }) {
   const [editing, setEditing] = useState<SiteOverview | null>(null);
+  const [removing, setRemoving] = useState<SiteOverview | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   // One trends call per site: a single user monitors a handful of sites.
@@ -92,6 +94,7 @@ export function Overview({ sites, reload }: { sites: SiteOverview[]; reload: () 
                   <div className="flex justify-end gap-2">
                     <Button icon="refresh" onClick={() => crawlNow(s)} disabled={busy === s.id || s.running_crawl_id !== null}>Crawl now</Button>
                     <Button icon="edit" onClick={() => setEditing(s)} aria-label={`Edit ${s.name}`} />
+                    <Button icon="trash" onClick={() => setRemoving(s)} aria-label={`Delete ${s.name}`} />
                   </div>
                 </td>
               </tr>
@@ -118,6 +121,7 @@ export function Overview({ sites, reload }: { sites: SiteOverview[]; reload: () 
             <div className="mt-3 flex gap-2">
               <Button icon="refresh" className="flex-1" onClick={() => crawlNow(s)} disabled={busy === s.id || s.running_crawl_id !== null}>Crawl now</Button>
               <Button icon="edit" onClick={() => setEditing(s)} aria-label={`Edit ${s.name}`} />
+                    <Button icon="trash" onClick={() => setRemoving(s)} aria-label={`Delete ${s.name}`} />
             </div>
           </li>
         ))}
@@ -128,6 +132,10 @@ export function Overview({ sites, reload }: { sites: SiteOverview[]; reload: () 
       </p>
 
       <SiteDialog site={editing ?? undefined} open={editing !== null} onClose={() => setEditing(null)} onSaved={reload} />
+      {removing && (
+        <DeleteSiteDialog site={removing} open crawling={removing.running_crawl_id !== null}
+          onClose={() => setRemoving(null)} onDeleted={() => { setRemoving(null); reload(); }} />
+      )}
     </>
   );
 }

@@ -18,6 +18,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const message = Array.isArray(detail) ? detail.map((d: { msg: string }) => d.msg).join("; ") : detail;
     throw new ApiError(response.status, message || `Request failed (${response.status})`);
   }
+  if (response.status === 204) return undefined as T; // No Content: nothing to parse
   return response.json() as Promise<T>;
 }
 
@@ -30,6 +31,7 @@ export const api = {
   site: (id: number) => request<Site>(`/sites/${id}`),
   createSite: (input: SiteInput) => request<Site>("/sites", json("POST", input)),
   updateSite: (id: number, input: SiteInput) => request<Site>(`/sites/${id}`, json("PATCH", input)),
+  deleteSite: (id: number) => request<void>(`/sites/${id}`, { method: "DELETE" }),
   trigger: (id: number) => request<{ crawl_id: number; created: boolean }>(`/sites/${id}/trigger`, { method: "POST" }),
   findings: (id: number, crawlId?: number) =>
     request<SiteFindings>(`/sites/${id}/findings${crawlId ? `?crawl_id=${crawlId}` : ""}`),

@@ -176,3 +176,18 @@ async def test_crawl_dead_jobs_listed_apart():
         missing = await c.get("/api/crawls/999/dead")
     assert [(d["url"], d["infra_attempts"]) for d in dead] == [("http://a.test/crash", 3)]
     assert missing.status_code == 404
+
+
+async def test_delete_site_204_then_gone():
+    seed, _ = await two_crawls()
+    async with api_client() as c:
+        r = await c.delete(f"/api/sites/{seed.site_id}")
+        assert r.status_code == 204 and r.content == b""
+        assert (await c.get(f"/api/sites/{seed.site_id}")).status_code == 404
+        assert (await c.get("/api/sites")).json() == []
+        assert (await c.delete(f"/api/sites/{seed.site_id}")).status_code == 404
+
+
+async def test_delete_unknown_site_404():
+    async with api_client() as c:
+        assert (await c.delete("/api/sites/999")).status_code == 404
