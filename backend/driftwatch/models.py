@@ -88,6 +88,7 @@ class Crawl(Base):
     # one the seed redirects to, if different (apex -> www). Links to any other
     # netloc are external: checked once, never crawled (D15).
     internal_netlocs: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
+    health_score: Mapped[int | None] = mapped_column(Integer)  # 0-100, set when the crawl finishes (D22)
 
 
 class Domain(Base):
@@ -221,6 +222,10 @@ class Finding(Base):
     detail_key: Mapped[str] = mapped_column(Text, server_default=text("''"))
     detail: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
     identity: Mapped[str] = mapped_column(String(32), Computed(FINDING_IDENTITY_SQL, persisted=True))
+    # new | ongoing | fixed | unverified, set by the comparison with the previous
+    # crawl (D21); NULL until then. fixed and unverified rows are carried forward
+    # from the previous crawl.
+    status: Mapped[str | None] = mapped_column(String(12))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

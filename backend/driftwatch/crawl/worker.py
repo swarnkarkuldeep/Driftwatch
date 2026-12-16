@@ -26,7 +26,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from driftwatch.analysis.content import record_content
-from driftwatch.analysis.findings import record_findings
+from driftwatch.analysis.finish import analyze_finished_crawl
 from driftwatch.analysis.ssl_check import ensure_ssl_checked
 from driftwatch.config import Settings
 from driftwatch.crawl.classify import Action, Classification, classify
@@ -384,11 +384,12 @@ async def _crawl_scope(crawl_id: int) -> tuple[int, list[str]]:
 async def _finalize(crawl_id: int) -> None:
     """Opportunistic completion check after each job (D7); the sweeper is the backstop.
 
-    Whoever finishes the crawl records its findings in the same transaction, so
-    a finished crawl always has them: a crash rolls back both (D17)."""
+    Whoever finishes the crawl analyzes it in the same transaction (findings,
+    comparison, health), so a finished crawl always has them: a crash rolls
+    back both (D17, D21)."""
     async with async_session() as session:
         if await finalize_if_idle(session, crawl_id):
-            await record_findings(session, crawl_id)
+            await analyze_finished_crawl(session, crawl_id)
         await session.commit()
 
 
@@ -475,7 +476,7 @@ async def _maintenance(settings: Settings, stop: asyncio.Event) -> None:
                 reaped = await reap_expired(session, max_infra_attempts=settings.max_infra_attempts)
                 finished = await finalize_idle_crawls(session)
                 for crawl_id in finished:
-                    await record_findings(session, crawl_id)
+                    await analyze_finished_crawl(session, crawl_id)
                 await session.commit()
             if reaped.requeued or reaped.dead or finished:
                 log.info("reaper: requeued %d, dead %d; finished crawls %s", reaped.requeued, reaped.dead, finished)

@@ -369,3 +369,50 @@ computed over that page's last 20 healthy results (2xx, outcome `ok`) from earli
 - **Bounded by the fetch timeout,** so one handshake never takes longer than one fetch attempt; the heartbeat keeps the lease alive meanwhile (it is not added to the lease budget).
 
 **Trade-offs:** if the worker dies between claiming and storing, that crawl has no SSL result for the host (the row stays with `checked_at` NULL; the next crawl checks again). Only hosts the crawl fetched pages on are checked; external link hosts are not (not the owner's certificates).
+
+## D21. Comparison: new, ongoing, fixed, unverified, and "fixed needs evidence" (Phase 8)
+
+**Decision:** when a crawl finishes, its findings are compared, by identity (D17), with the *open* findings of the site's previous finished crawl (open = new, ongoing or unverified):
+
+| status | meaning |
+|---|---|
+| `new` | in this crawl, not open in the previous one |
+| `ongoing` | in this crawl and open in the previous one |
+| `fixed` | open before, absent now, **and this crawl collected the evidence that would have produced it again** |
+| `unverified` | open before, absent now, but this crawl did not look again: still open, carried forward |
+
+Fixed and unverified findings are stored as rows of the *current* crawl (copies with that status). So each comparison only ever needs the crawl right before it, and a problem carried through three truncated crawls is still there in the fourth.
+
+**What counts as evidence**, per type (`_RECHECKED` in `compare.py`):
+- broken link / timeout: the linking page was parsed again (2xx), and either it no longer links to the target or the target was fetched again. Re-fetching the page alone is not enough: if the crawl was capped before reaching the target, the link was never re-tested.
+- broken canonical: the page was parsed again, and either its canonical changed or the target was fetched again.
+- duplicate title/description: the page was parsed again, and either its text changed or every other page of the group was parsed again.
+- single-page SEO: the page was parsed again (a 500 this time says nothing about its title).
+- redirect, loop, intermittent: the URL was fetched again. slow_page: a healthy timing again. ssl_expiring: the host was checked again.
+- a type with no rule is never fixed by default.
+
+**Why:** the spec's rule (5.9) is "fixed only if re-fetched", so a truncated crawl never makes problems look solved. Working through cases showed that "re-fetched" has to mean "the evidence was re-collected", which differs by type. A mutation test (treat every absence as fixed) fails 7 of the 16 comparison tests.
+
+**Alternatives:** compare against all past crawls (expensive, and ambiguous when they disagree); drop unverified findings (a capped crawl would look like a cleanup); mark only by page re-fetch (the broken-link and duplicate cases above would be falsely fixed).
+
+**Trade-offs:** a page removed from the site keeps its findings as unverified forever (nothing proves them fixed); Phase 10 can show their age. Copies of carried findings grow the table by the number of open findings per crawl.
+
+## D22. Health score (Phase 8)
+
+**Decision:**
+
+```
+score = 100 - 10 x (sum of weight x count, page-level findings) / pages crawled
+            - flat penalties for site-wide findings (ssl_expiring: 25)
+clamped to 0..100, rounded; counted over open findings (new, ongoing, unverified)
+```
+
+Weights (points per finding): broken_link 10, redirect_loop 8, timeout 6, broken_canonical 5, intermittent 4, missing_title 4, redirect_chain_too_long 3, slow_page 3, noindex 2, missing_meta_description 2, missing_h1 1, duplicate_title 1, duplicate_meta_description 0.5, image_without_alt 0.5. Any other type: 1.
+
+**Worked example:** 100 pages, 2 broken links and 10 missing descriptions: (2 x 10 + 10 x 2) / 100 = 0.4 points per page, x 10 = 4 off, score 96.
+
+**Why:** per-page normalisation makes three broken links on a 10-page site much worse than on a 1,000-page site, which matches how a visitor experiences it. Weights encode severity in an order a person can argue with line by line: a dead end (10) is worse than a missing snippet (2). An expiring certificate breaks every page at once, so it is a flat deduction that does not shrink as the site grows. Unverified findings still count: a crawl that saw less must not score better.
+
+**Alternatives:** a letter grade (less precise to track over time); a count of findings (ignores severity and size); a ratio of clean pages (a page with one missing alt counts like a page with a dead link).
+
+**Trade-offs:** the weights are judgement, not data. The score is for trends on one site, not for comparing sites. Many image findings on one page can outweigh one broken link.

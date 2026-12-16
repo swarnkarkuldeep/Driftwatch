@@ -7,6 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import text
 
 from driftwatch.__main__ import format_report
 from driftwatch.config import Settings
@@ -121,3 +122,37 @@ async def test_ssl_command_prints_days_left(tmp_path):
         out, err = await asyncio.wait_for(proc.communicate(), 60)
     assert proc.returncode == 0, err.decode()
     assert f"127.0.0.1:{port}: 9 days left" in out.decode()
+
+
+async def test_format_comparison_lists_by_status_with_health():
+    from driftwatch.__main__ import format_comparison
+    from driftwatch.analysis.finish import analyze_finished_crawl
+    from tests.analysis.helpers import add_result, next_crawl, seed_crawl
+
+    seed = await seed_crawl()
+    await add_result(seed, "/a", title=None)
+    await add_result(seed, "/b", h1_count=0)
+    async with async_session() as s:
+        await analyze_finished_crawl(s, seed.crawl_id)
+        await s.commit()
+    seed = await next_crawl(seed)
+    await add_result(seed, "/a")
+    await add_result(seed, "/b", h1_count=0)
+    async with async_session() as s:
+        await analyze_finished_crawl(s, seed.crawl_id)
+        await s.execute(text("UPDATE crawls SET status = 'finished' WHERE id = :c"), {"c": seed.crawl_id})
+        await s.commit()
+        out = await format_comparison(s, seed.site_id)
+    assert f"Crawl {seed.crawl_id}" in out and "health" in out
+    assert "fixed (1)\n  missing_title  http://a.test/a" in out
+    assert "ongoing (1)\n  missing_h1  http://a.test/b" in out
+    assert "new (0)" in out
+
+
+def test_crawl_report_names_the_site(fixture_server, test_db):
+    env = {**os.environ, "DATABASE_URL": TEST_DATABASE_URL}
+    proc = subprocess.run(
+        [sys.executable, "-m", "driftwatch", "crawl", f"{fixture_server}/ok", "--delay", "0"],
+        cwd=BACKEND, env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    assert "(site 1)" in proc.stdout.splitlines()[0]

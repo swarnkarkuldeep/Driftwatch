@@ -224,3 +224,23 @@ async def test_content_change_between_two_crawls(fixture_server):
     assert "+This is version 2 of the changing page." in changes[0].diff
     first_snapshots = await query("SELECT count(*) AS n FROM content_snapshots WHERE crawl_id = :c", c=first)
     assert first_snapshots[0].n > 10  # every parsed page got its first snapshot
+
+
+async def test_second_crawl_after_a_fix_shows_one_fixed_rest_ongoing(fixture_server, external_server):
+    # The phase's stop-and-review scenario (D21).
+    first = await crawl(f"{fixture_server}/")
+    async with httpx.AsyncClient() as c:
+        await c.post(f"{fixture_server}/__reset")  # /flaky fails twice again, like a fresh visit
+        await c.post(f"{fixture_server}/__mutate", params={"fix": "broken-link"})
+    second = await crawl(f"{fixture_server}/")
+    rows = await query("SELECT crawl_id, page_url, type, detail_key, status FROM findings WHERE crawl_id IN (:a, :b)",
+                       a=first, b=second)
+    first_rows = [r for r in rows if r.crawl_id == first]
+    second_rows = [r for r in rows if r.crawl_id == second]
+    assert {r.status for r in first_rows} == {"new"}
+    fixed = [(r.page_url, r.type, r.detail_key) for r in second_rows if r.status == "fixed"]
+    assert fixed == [(f"{fixture_server}/broken-links", "broken_link", f"{fixture_server}/missing-page")]
+    assert sorted(r.status for r in second_rows) == ["fixed"] + ["ongoing"] * (len(first_rows) - 1)
+    scores = await query("SELECT id, health_score FROM crawls WHERE id IN (:a, :b) ORDER BY id", a=first, b=second)
+    assert all(r.health_score is not None for r in scores)
+    assert scores[1].health_score >= scores[0].health_score  # one problem fewer

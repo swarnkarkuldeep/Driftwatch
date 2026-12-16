@@ -5,6 +5,9 @@
         finishes, print a summary.
     uv run python -m driftwatch findings <crawl_id>
         List a finished crawl's findings, grouped by type, and its dead jobs.
+    uv run python -m driftwatch compare <site_id>
+        The site's latest finished crawl against the one before: new, ongoing,
+        fixed and unverified findings, and the health score.
     uv run python -m driftwatch changes <crawl_id>
         Show the content diffs of pages that changed since the site's previous crawl.
     uv run python -m driftwatch ssl <host[:port]>
@@ -27,6 +30,7 @@ from datetime import datetime, timezone
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from driftwatch.analysis.compare import FindingStatus, previous_crawl_id
 from driftwatch.analysis.findings import dead_jobs
 from driftwatch.analysis.ssl_check import certificate_not_after, days_left, split_netloc
 from driftwatch.config import Settings
@@ -37,7 +41,7 @@ from driftwatch.db import async_session, get_engine, init_engine
 
 def format_report(report: CrawlReport) -> str:
     out = [
-        f"Crawl {report.crawl_id}: {'finished' if report.finished else 'NOT finished'}"
+        f"Crawl {report.crawl_id} (site {report.site_id}): {'finished' if report.finished else 'NOT finished'}"
         + (" (capped at max pages: not every page was reached)" if report.capped else ""),
         f"Pages fetched: {report.pages}   External links checked: {report.external_links}",
         "",
@@ -81,6 +85,43 @@ async def format_findings(session: AsyncSession, crawl_id: int) -> str:
     out.append(f"Dead jobs ({len(dead)}): URLs that crashed our workers, not site findings")
     out.extend(f"  {j.url}" for j in dead)
     return "\n".join(out).rstrip() + "\n"
+
+
+async def format_comparison(session: AsyncSession, site_id: int) -> str:
+    latest = (await session.execute(text(
+        "SELECT id, health_score FROM crawls WHERE site_id = :s AND status = 'finished' ORDER BY id DESC LIMIT 1"),
+        {"s": site_id})).one_or_none()
+    if latest is None:
+        return f"Site {site_id}: no finished crawl yet\n"
+    header = f"Crawl {latest.id} of site {site_id}: health {latest.health_score}/100"
+    prev = await previous_crawl_id(session, site_id, latest.id)
+    if prev is None:
+        header += " (first crawl: everything is new)"
+    else:
+        prev_health = (await session.execute(
+            text("SELECT health_score FROM crawls WHERE id = :c"), {"c": prev})).scalar_one()
+        header += f", compared with crawl {prev} (health {prev_health}/100)"
+    rows = (await session.execute(text(
+        "SELECT status, type, page_url, detail_key FROM findings WHERE crawl_id = :c ORDER BY type, page_url, detail_key"),
+        {"c": latest.id})).all()
+    out = [header, ""]
+    for status in FindingStatus:
+        items = [r for r in rows if r.status == status]
+        out.append(f"{status} ({len(items)})")
+        out.extend(f"  {r.type}  {r.page_url}" + (f"  -> {r.detail_key}" if r.detail_key else "") for r in items)
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+async def _compare(args: argparse.Namespace) -> int:
+    settings = Settings()
+    init_engine(settings.database_url)
+    try:
+        async with async_session() as session:
+            print(await format_comparison(session, args.site_id))
+    finally:
+        await get_engine().dispose()
+    return 0
 
 
 async def format_changes(session: AsyncSession, crawl_id: int) -> str:
@@ -166,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     crawl.add_argument("--delay", type=float, help="default per-domain delay in seconds (default 1)")
     findings = sub.add_parser("findings", help="list a finished crawl's findings")
     findings.add_argument("crawl_id", type=int)
+    compare = sub.add_parser("compare", help="latest crawl of a site against the one before")
+    compare.add_argument("site_id", type=int)
     changes = sub.add_parser("changes", help="show content diffs found by a crawl")
     changes.add_argument("crawl_id", type=int)
     ssl_cmd = sub.add_parser("ssl", help="days until a host's TLS certificate expires")
@@ -177,8 +220,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        command = {"crawl": _crawl, "findings": _findings, "changes": _changes, "ssl": _ssl, "worker": _worker}[
-            args.command]
+        command = {"crawl": _crawl, "findings": _findings, "compare": _compare, "changes": _changes, "ssl": _ssl,
+                   "worker": _worker}[args.command]
         return asyncio.run(command(args))
     except KeyboardInterrupt:
         return 130

@@ -29,6 +29,7 @@ class RedirectProblem:
 @dataclass
 class CrawlReport:
     crawl_id: int
+    site_id: int
     finished: bool
     capped: bool
     pages: int = 0
@@ -45,8 +46,8 @@ async def crawl_report(session: AsyncSession, crawl_id: int) -> CrawlReport:
     async def rows(sql: str) -> list:
         return list((await session.execute(text(sql), {"c": crawl_id})).all())
 
-    (crawl,) = await rows("SELECT status, capped FROM crawls WHERE id = :c")
-    report = CrawlReport(crawl_id, finished=crawl.status == "finished", capped=crawl.capped)
+    (crawl,) = await rows("SELECT site_id, status, capped FROM crawls WHERE id = :c")
+    report = CrawlReport(crawl_id, crawl.site_id, finished=crawl.status == "finished", capped=crawl.capped)
     for r in await rows("SELECT kind, count(*) AS n FROM page_results WHERE crawl_id = :c GROUP BY kind"):
         if r.kind == "page":
             report.pages = r.n
