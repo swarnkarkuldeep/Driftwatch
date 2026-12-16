@@ -84,7 +84,7 @@ async def fetch(
     The body is read only for HTML (or anything, with `read_any_body`), never
     with `skip_body` (an external link check needs the status, not the page).
     """
-    started = time.monotonic()
+    started = time.perf_counter()  # perf_counter: monotonic() ticks every 15.6 ms on Windows
     result = FetchResult(final_url=url, status_code=None)
     opts = _Options(method, max_hops, max_body_bytes, read_any_body, skip_body, pace)
     slept = [0.0]  # politeness waits, kept outside `result` so a timeout cannot lose it
@@ -97,7 +97,7 @@ async def fetch(
         _fail(result, _connect_error(exc))
     except httpx.TransportError:  # ReadError, RemoteProtocolError, ...
         _fail(result, FetchError.network)
-    result.elapsed_ms = (time.monotonic() - started - slept[0]) * 1000
+    result.elapsed_ms = (time.perf_counter() - started - slept[0]) * 1000
     return result
 
 
@@ -142,9 +142,9 @@ async def _follow(
             result.final_url = target
         # The response is closed here, before we wait and send the next request.
         if opts.pace is not None:
-            started = time.monotonic()
+            started = time.perf_counter()
             await opts.pace()
-            waited = time.monotonic() - started
+            waited = time.perf_counter() - started
             slept[0] += waited
             if deadline.when() is not None:
                 deadline.reschedule(deadline.when() + waited)  # waiting on ourselves is not a timeout

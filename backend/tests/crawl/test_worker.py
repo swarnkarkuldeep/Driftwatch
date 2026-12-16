@@ -180,3 +180,14 @@ async def test_start_crawl_returns_the_running_crawl(fixture_server):
         second = await start_crawl(s, f"{fixture_server}/", fast())
         await s.commit()
     assert first == second  # "crawl now" while one is running returns it (spec 10a item 5)
+
+
+async def test_canonical_target_is_fetched(fixture_server):
+    # Nothing links to /seo/canonical-gone; the page declares it as its canonical
+    # URL. The crawl must fetch it to know whether the canonical is broken (D17).
+    crawl_id = await crawl(f"{fixture_server}/seo/broken-canonical", fast(max_depth=1))
+    rows = await query("SELECT url, status FROM jobs WHERE crawl_id = :c ORDER BY url", c=crawl_id)
+    assert [(r.url, r.status) for r in rows] == [
+        (f"{fixture_server}/seo/broken-canonical", "done"),
+        (f"{fixture_server}/seo/canonical-gone", "failed"),
+    ]

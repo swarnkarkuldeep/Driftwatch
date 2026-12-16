@@ -35,6 +35,14 @@ async def test_ok_page(client, fixture_server):
     assert r.elapsed_ms > 0
 
 
+async def test_response_time_has_sub_millisecond_resolution(client, fixture_server):
+    # time.monotonic() ticks every 15.6 ms on Windows, so fast local pages measured
+    # 0 or 15.6 ms. Response times feed slowness detection: they must be real.
+    times = [(await fetch(client, f"{fixture_server}/ok")).elapsed_ms for _ in range(20)]
+    assert min(times) > 0
+    assert len({round(t, 3) for t in times}) > 3  # not stuck on a few clock ticks
+
+
 async def test_chain_of_three_hops_recorded(client, fixture_server):
     r = await fetch(client, f"{fixture_server}/redirect/chain/1")
     assert r.chain == [

@@ -54,14 +54,18 @@ async def crawl_report(session: AsyncSession, crawl_id: int) -> CrawlReport:
             report.external_links = r.n
 
     # A broken page is reported once per page that links to it (`links ? url`:
-    # does the JSON array contain this string).
+    # does the JSON array contain this string), the same rule as findings.
     broken = await rows(
         """
         SELECT b.url, b.kind, coalesce(b.status_code::text, b.error) AS status, coalesce(ref.url, '') AS referrer
           FROM page_results b
+          JOIN jobs j ON j.id = b.job_id
           LEFT JOIN page_results ref ON ref.crawl_id = b.crawl_id AND ref.links ? b.url
          WHERE b.crawl_id = :c AND b.outcome = 'broken'
            AND coalesce(b.error, '') NOT IN ('redirect_loop', 'too_many_redirects')
+           -- a broken URL nobody links to (a canonical or redirect target) is not a
+           -- broken link; only the seed is reported without a linking page (D17)
+           AND (ref.url IS NOT NULL OR j.depth = 0)
          ORDER BY b.url, referrer
         """
     )

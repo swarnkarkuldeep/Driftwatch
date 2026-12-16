@@ -3,6 +3,8 @@
     uv run python -m driftwatch crawl <url> [--workers N] [--max-pages N] [--delay SECONDS]
         Start (or join) a crawl of <url>, run a worker in this process until it
         finishes, print a summary.
+    uv run python -m driftwatch findings <crawl_id>
+        List a finished crawl's findings, grouped by type, and its dead jobs.
     uv run python -m driftwatch worker [--workers N] [--id NAME]
         Run a worker until interrupted. Start several, in several terminals or
         machines, against one database: they coordinate through Postgres alone.
@@ -17,6 +19,10 @@ import os
 import socket
 import sys
 
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from driftwatch.analysis.findings import dead_jobs
 from driftwatch.config import Settings
 from driftwatch.crawl.report import CrawlReport, crawl_report
 from driftwatch.crawl.worker import crawl_until_finished, run_worker
@@ -46,6 +52,40 @@ def format_report(report: CrawlReport) -> str:
     section("Skipped by robots.txt", report.skipped_robots)
     section("Dead jobs (crashed workers 3 times; not a site finding)", report.dead)
     return "\n".join(out).rstrip() + "\n"
+
+
+async def format_findings(session: AsyncSession, crawl_id: int) -> str:
+    rows = (await session.execute(
+        text("SELECT type, page_url, detail_key, detail FROM findings WHERE crawl_id = :c "
+             "ORDER BY type, page_url, detail_key"), {"c": crawl_id})).all()
+    by_type: dict[str, list] = {}
+    for row in rows:
+        by_type.setdefault(row.type, []).append(row)
+    out = [f"Crawl {crawl_id}: {len(rows)} findings", ""]
+    for type_, items in by_type.items():
+        out.append(f"{type_} ({len(items)})")
+        for r in items:
+            line = f"  {r.page_url}"
+            if r.detail_key:
+                status = r.detail.get("status")
+                line += f"\n      -> {r.detail_key}" + (f"  [{status}]" if status is not None else "")
+            out.append(line)
+        out.append("")
+    dead = await dead_jobs(session, crawl_id)
+    out.append(f"Dead jobs ({len(dead)}): URLs that crashed our workers, not site findings")
+    out.extend(f"  {j.url}" for j in dead)
+    return "\n".join(out).rstrip() + "\n"
+
+
+async def _findings(args: argparse.Namespace) -> int:
+    settings = Settings()
+    init_engine(settings.database_url)
+    try:
+        async with async_session() as session:
+            print(await format_findings(session, args.crawl_id))
+    finally:
+        await get_engine().dispose()
+    return 0
 
 
 async def _crawl(args: argparse.Namespace) -> int:
@@ -86,6 +126,8 @@ def main(argv: list[str] | None = None) -> int:
     crawl.add_argument("--workers", type=int, default=8, help="concurrent claim loops (default 8)")
     crawl.add_argument("--max-pages", type=int, help="override max_pages for this crawl")
     crawl.add_argument("--delay", type=float, help="default per-domain delay in seconds (default 1)")
+    findings = sub.add_parser("findings", help="list a finished crawl's findings")
+    findings.add_argument("crawl_id", type=int)
     worker = sub.add_parser("worker", help="run a worker until interrupted")
     worker.add_argument("--workers", type=int, default=8)
     worker.add_argument("--id", help="worker id prefix (default host-pid)")
@@ -93,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        return asyncio.run(_crawl(args) if args.command == "crawl" else _worker(args))
+        command = {"crawl": _crawl, "findings": _findings, "worker": _worker}[args.command]
+        return asyncio.run(command(args))
     except KeyboardInterrupt:
         return 130
 

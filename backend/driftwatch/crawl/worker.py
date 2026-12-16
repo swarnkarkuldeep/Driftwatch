@@ -25,6 +25,7 @@ from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from driftwatch.analysis.findings import record_findings
 from driftwatch.config import Settings
 from driftwatch.crawl.classify import Action, Classification, classify
 from driftwatch.crawl.fetcher import FetchError, FetchResult, fetch
@@ -234,7 +235,12 @@ async def _crawl_page(ctx: WorkerContext, job: ClaimedJob, worker_id: str) -> No
         session.add(_result(job, job.url, result, outcome=verdict.outcome, parsed=own_content))
 
         if parsed is not None:
-            await _enqueue_links(session, ctx, job, parsed.links, set(netlocs))
+            # The canonical URL is followed like a link: the site says it is the
+            # real address of this page, so we must know whether it works (D17).
+            targets = parsed.links
+            if parsed.canonical and parsed.canonical not in targets and parsed.canonical != result.final_url:
+                targets = [*targets, parsed.canonical]
+            await _enqueue_links(session, ctx, job, targets, set(netlocs))
         if verdict.action is Action.ok and result.status_code is not None:
             await observe_response(session, job.domain_id, result.elapsed_ms, base_delay=base)
         await session.commit()
@@ -360,9 +366,13 @@ async def _internal_netlocs(crawl_id: int) -> list[str]:
 
 
 async def _finalize(crawl_id: int) -> None:
-    """Opportunistic completion check after each job (D7); the sweeper is the backstop."""
+    """Opportunistic completion check after each job (D7); the sweeper is the backstop.
+
+    Whoever finishes the crawl records its findings in the same transaction, so
+    a finished crawl always has them: a crash rolls back both (D17)."""
     async with async_session() as session:
-        await finalize_if_idle(session, crawl_id)
+        if await finalize_if_idle(session, crawl_id):
+            await record_findings(session, crawl_id)
         await session.commit()
 
 
@@ -448,6 +458,8 @@ async def _maintenance(settings: Settings, stop: asyncio.Event) -> None:
             async with async_session() as session:
                 reaped = await reap_expired(session, max_infra_attempts=settings.max_infra_attempts)
                 finished = await finalize_idle_crawls(session)
+                for crawl_id in finished:
+                    await record_findings(session, crawl_id)
                 await session.commit()
             if reaped.requeued or reaped.dead or finished:
                 log.info("reaper: requeued %d, dead %d; finished crawls %s", reaped.requeued, reaped.dead, finished)

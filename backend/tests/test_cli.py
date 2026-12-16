@@ -59,3 +59,32 @@ def test_crawl_command_runs_as_a_program(fixture_server, test_db):
     assert proc.returncode == 0, proc.stderr
     assert "Broken links" in proc.stdout
     assert f"{httpx.URL(fixture_server).netloc.decode()}/missing-page" in proc.stdout
+
+
+async def test_format_findings_groups_by_type():
+    from driftwatch.__main__ import format_findings
+    from driftwatch.analysis.findings import record_findings
+    from tests.analysis.helpers import add_result, seed_crawl
+
+    seed = await seed_crawl()
+    missing = await add_result(seed, "/missing", status_code=404, outcome="broken", parsed=False)
+    page = await add_result(seed, "/a", links=[missing], title=None)
+    async with async_session() as s:
+        await record_findings(s, seed.crawl_id)
+        await s.commit()
+        out = await format_findings(s, seed.crawl_id)
+    assert "broken_link (1)" in out and f"{page}\n      -> {missing}  [404]" in out
+    assert "missing_title (1)" in out
+    assert "Dead jobs (0)" in out
+
+
+def test_findings_command_runs_as_a_program(fixture_server, test_db):
+    env = {**os.environ, "DATABASE_URL": TEST_DATABASE_URL}
+    run = lambda *args: subprocess.run(  # noqa: E731
+        [sys.executable, "-m", "driftwatch", *args], cwd=BACKEND, env=env, capture_output=True, text=True, timeout=120)
+    crawl = run("crawl", f"{fixture_server}/broken-links", "--delay", "0", "--max-pages", "8")
+    assert crawl.returncode == 0, crawl.stderr
+    crawl_id = crawl.stdout.split()[1].rstrip(":")  # "Crawl 7: finished ..."
+    proc = run("findings", crawl_id)
+    assert proc.returncode == 0, proc.stderr
+    assert "broken_link (3)" in proc.stdout and "/missing-page" in proc.stdout  # /missing-page, /gone, external

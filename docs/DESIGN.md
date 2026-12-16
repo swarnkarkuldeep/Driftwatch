@@ -280,3 +280,32 @@ Within one job, redirects are followed by hand (D13; chains over 2 hops and loop
 - Never parsing external pages keeps the crawl inside the site and makes its size predictable.
 
 **Trade-offs:** a server that rejects both HEAD and plain GET from non-browsers (bot protection) is reported broken. That is a known limitation of every link checker. The finding says what we saw (403, 429), so a person can judge.
+
+## D17. Findings: what a finding is, where it is reported, and its identity (Phase 6)
+
+**Decision:** a finding is a row `(crawl_id, page_url, type, detail_key, detail)`. Its identity is `(page_url, type, detail_key)` (spec 5.9): the same three values in two crawls are the same problem, so Phase 8 can call it new, ongoing or fixed. `detail` (status, chain, the other pages of a duplicate group) is for display and is not part of the identity.
+
+| type | reported on (`page_url`) | `detail_key` |
+|---|---|---|
+| `broken_link` (4xx/5xx, DNS, refused, TLS) | each page that links to the URL | the broken URL |
+| `timeout` (still timing out after retries) | each page that links to the URL | the URL |
+| `redirect_chain_too_long` (> 2 hops, or we gave up at 5) | the URL that starts the chain | "" |
+| `redirect_loop` | the URL whose chain repeats | "" |
+| `intermittent` (failed, then worked on a retry) | the page | "" |
+| `missing_title`, `missing_meta_description`, `missing_h1`, `noindex` | the page | "" |
+| `image_without_alt` | the page | the image URL |
+| `duplicate_title`, `duplicate_meta_description` | every page in the group | the shared text |
+| `broken_canonical` | the page | the canonical URL |
+
+**Why these choices:**
+- **A broken link belongs to the page that contains it.** The page is what the site owner edits to fix it. Two pages linking to one dead URL are two fixes, so two findings. The seed is the exception: nothing links to it, so it is reported on itself. A broken URL that nobody links to (a canonical or redirect target) is reported where it is used (`broken_canonical`, or the redirect source's own broken link), never twice.
+- **`timeout` and `intermittent` are separate types**, not flavours of broken: a page that works on the third try is a different problem from a dead one, and a different problem from "slow" (spec 5.6). A redirect loop is not also reported as a broken link.
+- **SEO checks run only on parsed 2xx pages.** The fetcher also reads error pages' HTML, but a 404 page's missing description is not worth fixing. Several `<h1>`s are not a finding (HTML5 allows them). `noindex` comes from `<meta name="robots">` only; the `X-Robots-Tag` header is not stored yet.
+- **Canonical URLs are crawled.** A page's canonical is enqueued like a link, because "your canonical points at a 404" can only be known if we fetch it.
+- **Findings are recorded in the transaction that finishes the crawl** (the worker's opportunistic finalizer and the sweeper both do it). A crash rolls back both, so there is never a finished crawl without findings. Recording is idempotent (`ON CONFLICT DO NOTHING` on the identity), so calling it again is harmless.
+- **The identity is hashed.** `identity = md5(type, page_url, detail_key)` is a stored generated column with `UNIQUE (crawl_id, identity)`. A title or URL can be longer than a btree entry allows (~2.7 kB). A newline separates the parts so different splits cannot collide. Postgres computes the hash itself, so the application can never write one inconsistent with the row.
+- **Dead jobs are not findings.** A URL that crashed our workers three times tells us about our code, not the site. `dead_jobs()` lists them separately.
+
+**Alternatives:** findings computed on read (no table: every comparison would redo every crawl's analysis); a finding per broken URL instead of per linking page (hides how many pages need fixing); a natural-key unique index on the three text columns (breaks on long titles).
+
+**Trade-offs:** finding broken links uses `links ? url` on JSONB, which no index serves: fine at hundreds of pages, the first query to change at many thousands (a `page_links` table). A title change on a duplicate group makes it a new finding (the text is in the identity). Two titles that differ only in letter case are not treated as duplicates.

@@ -4,6 +4,7 @@ from datetime import datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Computed,
     DateTime,
     Enum,
     Float,
@@ -192,4 +193,32 @@ class PageResult(Base):
     robots_meta: Mapped[str | None] = mapped_column(Text)
     canonical: Mapped[str | None] = mapped_column(Text)
     links: Mapped[list | None] = mapped_column(JSONB)  # outgoing <a href> targets, normalized
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# md5 of the identity, so the unique index stays small however long a title or
+# URL is (a btree entry cannot exceed about 2.7 kB). chr(10) separates the parts,
+# so ("ab", "c") and ("a", "bc") hash differently.
+FINDING_IDENTITY_SQL = "md5(type || chr(10) || page_url || chr(10) || detail_key)"
+
+
+class Finding(Base):
+    """A named problem found by one crawl (D17).
+
+    Identity is (page_url, type, detail_key), spec 5.9: the same three values in
+    two crawls are the same problem, which is how Phase 8 tells new, ongoing and
+    fixed apart. `identity` is a hash of them, kept by Postgres (a generated
+    column), unique per crawl: recording a crawl's findings twice adds nothing.
+    """
+
+    __tablename__ = "findings"
+    __table_args__ = (UniqueConstraint("crawl_id", "identity", name="uq_findings_crawl_identity"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    crawl_id: Mapped[int] = mapped_column(ForeignKey("crawls.id", ondelete="CASCADE"))
+    page_url: Mapped[str] = mapped_column(Text)
+    type: Mapped[str] = mapped_column(String(40))
+    detail_key: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    detail: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
+    identity: Mapped[str] = mapped_column(String(32), Computed(FINDING_IDENTITY_SQL, persisted=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
