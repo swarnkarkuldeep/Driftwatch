@@ -27,3 +27,9 @@ Written for the owner, built up phase by phase. Each part explains an idea first
 **Questions to be able to answer:** What is the difference between `await f()` and `create_task(f())`? Why can't two tasks interleave between two lines with no `await`? What would happen to the heartbeat if a worker did a 10-second CPU-bound parse inside a coroutine?
 
 (Part 2, in Phase 4: semaphores, connection pools, timeouts, how hangs and leaks look and how to find them.)
+
+### Aside (Phase 2): two event loops in one test run
+
+The fixture-site tests run a real web server *inside* the test process. `conftest.serve_in_thread` starts uvicorn in a separate OS thread, and uvicorn calls `asyncio.run()` there, so that thread has **its own event loop**. Why not just run the server as a task on the test's loop? It would work while the test is awaiting, but any blocking step on the test side (a sync fixture that calls `time.sleep`, a slow `to_thread` hand-off) would freeze the server too, and a test that hangs would take its own server down with it, which makes hangs confusing to debug. Two threads, two loops: the test loop sends a request and awaits; the OS wakes the server's loop when bytes arrive on its socket; the reply wakes the test loop. They share nothing but the socket (and the fixture's state object, which tests only touch between requests).
+
+Inside the server, every endpoint is `async def`, so all of them run on that one server thread. That is why `s.hits["flaky"] += 1` needs no lock: there is no `await` between reading and writing the counter, so no other request can run in the middle (part 1's rule). If the endpoints were plain `def`, Starlette would run them in a thread pool, and that same line would become a real race.

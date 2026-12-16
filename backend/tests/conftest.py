@@ -1,14 +1,22 @@
 import asyncio
 import os
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import asyncpg
 import pytest
+import uvicorn
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
+from starlette.applications import Starlette
 
 from driftwatch import db
+from fixture_site.app import create_app
 
 ADMIN_DSN = os.environ.get(
     "TEST_ADMIN_DSN", "postgresql://driftwatch:driftwatch@localhost:5433/postgres"
@@ -81,3 +89,68 @@ async def clean_db(test_db):
 async def session(clean_db):
     async with db.async_session() as s:
         yield s
+
+
+# --- fixture site ------------------------------------------------------------
+
+
+@contextmanager
+def serve_in_thread(app: Starlette) -> Iterator[str]:
+    """Run `app` under uvicorn in a background thread; yield its base URL.
+
+    The server gets its own thread and its own event loop, so it keeps serving
+    while a test's coroutine is awaiting a response from it on the test loop.
+    We bind the socket ourselves on port 0 so the OS picks a free port, and we
+    know the port before the server starts.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if not thread.is_alive() or time.monotonic() > deadline:
+            raise RuntimeError("fixture server failed to start")
+        time.sleep(0.01)
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        sock.close()
+
+
+@pytest.fixture(scope="session")
+def _external_site() -> Iterator[tuple[Starlette, str]]:
+    app = create_app()
+    with serve_in_thread(app) as base:
+        yield app, base
+
+
+@pytest.fixture(scope="session")
+def _fixture_site(_external_site) -> Iterator[tuple[Starlette, str]]:
+    app = create_app(external_base=_external_site[1])
+    with serve_in_thread(app) as base:
+        yield app, base
+
+
+@pytest.fixture
+def external_server(_external_site) -> str:
+    """Base URL of a second fixture instance (another port, so another site), reset for this test."""
+    app, base = _external_site
+    app.state.fixture.reset()
+    return base
+
+
+@pytest.fixture
+def fixture_server(_fixture_site, external_server) -> str:
+    """Base URL of the fixture site, with counters and mutations reset for this test.
+
+    Servers start once per session (startup costs ~100 ms); resetting state per
+    test keeps tests independent anyway.
+    """
+    app, base = _fixture_site
+    app.state.fixture.reset()
+    return base

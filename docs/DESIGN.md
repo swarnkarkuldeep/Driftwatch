@@ -115,3 +115,23 @@ If step 2 finds nothing, roll back so the slot is not spent.
 **Alternatives rejected:** a `pending_count` on the crawl row (a hot row that every job updates, and it drifts after crashes); locking the crawl row on every completion (correct but serializes all completions of a crawl).
 
 **Terminal job states:** `done`, `failed` (the site failed: a finding), `dead` (D6), `skipped` (robots.txt or the page cap).
+
+## D8. Fixture-driven testing: the expected manifest is the oracle (Phase 2)
+
+**Decision:** a small Starlette site in the repo (`fixture_site/`) with deliberately planted problems, plus `fixture_site/expected.py`, which lists every one of them (`EXPECTED`, also served at `/__expected`). Crawler tests in later phases crawl the fixture and compare what Driftwatch reports against the manifest: nothing missing, nothing extra. Every route with a planted problem is tagged with its manifest categories where it is registered, and a test checks the tags and the manifest name the same routes, category by category, in both directions.
+
+**Alternatives:** testing against real websites; mocking HTTP responses per test (respx-style); hand-written expected values inside each test.
+
+**Why:**
+- Real sites change, rate-limit and go down, so tests against them are neither repeatable nor exact. "We found 7 broken links" means nothing unless you know there are exactly 7.
+- Mocked responses test the parser against what we *think* HTTP looks like. The fixture is a real server on a real socket, so redirects, `Retry-After`, chunked bodies with no `Content-Length`, Latin-1 bytes and slow responses all go through the real client stack.
+- One manifest instead of expectations scattered across tests: when a problem is added, the tag-versus-manifest test fails until it is documented, so the oracle cannot silently go stale.
+- Every page *not* in the manifest is clean by construction (unique title and description, an h1, alt text), so "no extra findings" is a real assertion, not wishful thinking.
+
+**How it is controlled:**
+- State (request counters for `/flaky` and `/ratelimited`, applied mutations, the arrival log) lives in one object per app. Tests reset it before each test, so the session-wide server does not leak state between tests.
+- `POST /__mutate?fix=<key>` changes the site between two crawls (fix a broken link, change `/changing`), for comparison and change-detection tests. Control endpoints that change state are POST-only, so a crawler following links can never trigger them.
+- `/__stats` records each request's arrival time per Host, with the server's monotonic clock, so a test can check request spacing from the *server's* side, independent of what the crawler believes it did.
+- A second instance on another port plays the external site (another port means another site, since scope is `host:port`).
+
+**Trade-offs:** the fixture only contains the problems we thought of, so passing it proves the crawler handles *those* cases, not the whole web. The manifest has to be kept in step with the site by hand (the tag test catches a missing entry, not a wrong detail such as a hop count; per-route tests cover those). Slowness is not in the manifest: it is judged against a page's own history (Phase 7), which `/slow?ms=N` lets tests construct.
