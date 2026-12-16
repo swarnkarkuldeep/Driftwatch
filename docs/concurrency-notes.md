@@ -33,3 +33,33 @@ Written for the owner, built up phase by phase. Each part explains an idea first
 The fixture-site tests run a real web server *inside* the test process. `conftest.serve_in_thread` starts uvicorn in a separate OS thread, and uvicorn calls `asyncio.run()` there, so that thread has **its own event loop**. Why not just run the server as a task on the test's loop? It would work while the test is awaiting, but any blocking step on the test side (a sync fixture that calls `time.sleep`, a slow `to_thread` hand-off) would freeze the server too, and a test that hangs would take its own server down with it, which makes hangs confusing to debug. Two threads, two loops: the test loop sends a request and awaits; the OS wakes the server's loop when bytes arrive on its socket; the reply wakes the test loop. They share nothing but the socket (and the fixture's state object, which tests only touch between requests).
 
 Inside the server, every endpoint is `async def`, so all of them run on that one server thread. That is why `s.hits["flaky"] += 1` needs no lock: there is no `await` between reading and writing the counter, so no other request can run in the middle (part 1's rule). If the endpoints were plain `def`, Starlette would run them in a thread pool, and that same line would become a real race.
+
+## Part 2: semaphores, connection pools, timeouts, leaks and hangs
+
+**A semaphore is a counter of permits.** `sem = asyncio.Semaphore(5)` starts with 5. `async with sem:` takes one (if none are left, the task *waits* at that line, suspended, without blocking anyone else) and gives it back on the way out, even if the block raised. So at most 5 tasks are ever inside the block. That is all `bounded_gather` (`driftwatch/concurrency.py`) is: wrap each coroutine in `async with sem`, run them all. `test_bounded_gather_never_exceeds_limit` records the peak number inside the block: exactly 5.
+
+Two different limits, often confused:
+- **Our own resources:** how many requests we have in flight at once (sockets, memory). That is the semaphore.
+- **The site's patience:** how often we hit one domain. That is the domain slot (D3) and the delay (D12), enforced in the database because it must hold across processes. A semaphore is per process and cannot do this.
+
+**What `gather` gets wrong, and `TaskGroup` gets right.** `await asyncio.gather(a(), b(), c())`: if `b` raises, `gather` raises immediately, but `a` and `c` keep running in the background with nobody awaiting them: orphans, still holding connections. `async with asyncio.TaskGroup() as tg:` waits for every task before the block ends, and the first failure *cancels* the rest. Cancellation means: the next time that task reaches an `await`, a `CancelledError` is raised inside it, so its `finally` and `async with` cleanups run. `test_failure_cancels_siblings` checks all three siblings were cancelled.
+
+**Connection pools and keep-alive.** Opening a TCP connection costs a round trip; HTTPS adds a TLS handshake (one or two more). HTTP/1.1 keep-alive lets one connection carry many requests, one after another. An `httpx.AsyncClient` owns a *pool* of such connections, keyed by host. Hence the rule: **one client for the whole program, closed at shutdown**. Run `uv run python -m driftwatch.demos.leak_demo` (from `backend/`): a client per request that is never closed leaves one socket open per request (the server counts 20); `async with` per request closes each (0, but 20 handshakes); one shared client uses 1 connection and closes it at the end.
+
+A leak is any resource whose "close" depends on someone remembering to call it. The cure is always the same shape: `async with` (or `try/finally`) right where the resource is created, so the close runs on every path out, exceptions and cancellation included.
+
+**Hangs: a wait for something that never comes.** An `await` with no timeout on a server that accepted the connection and never answers waits forever. No exception, no log line: the program just stops making progress. Run `uv run python -m driftwatch.demos.hang_demo`. It starts such a fetch, waits 2 s, and prints `dump_tasks()`:
+
+```
+fetch-without-timeout [pending]: AsyncClient.get (_client.py:1768)
+    -> ... -> AsyncHTTP11Connection._receive_response_headers (http11.py:177)
+    -> ... -> SocketStream.receive (_asyncio.py:1431)
+    -> Event.wait (locks.py:212)
+    -> <_asyncio.FutureIter object ...>
+```
+
+**How to read a task dump:** the left end is where the task started; each `->` is "which awaited"; the right end is what it is actually blocked on. Here: the request was sent, and it is waiting for response *headers* to arrive on the socket. So the server never answered (versus, say, stuck in `connect`, which would mean the server never accepted, or stuck in our own `Event.wait`, which would mean our own code forgot to `set()` something). Then the fix: `async with asyncio.timeout(1): ...` cancels the operation after 1 s and raises `TimeoutError`, which we can handle like any other failure.
+
+**Two layers of timeout in Driftwatch** (`driftwatch/crawl/fetcher.py`): httpx's timeout bounds each socket operation (connect, each read), and `fetch(..., deadline_seconds=...)` bounds the whole attempt. Why both? A server that sends one byte every 4 s never trips a 5 s read timeout, yet the page takes forever. The lease rule (D5) promises an attempt takes at most `fetch_timeout_seconds`; only an overall deadline keeps that promise.
+
+**Questions to be able to answer:** Why can't a semaphore enforce a per-domain rate limit across worker processes? What happens to the other tasks when one task in a `gather` raises, and in a `TaskGroup`? Why does a never-closed `AsyncClient` leak a socket even after its request finished? A crawler has stopped making progress but has not crashed: how do you find out what it is waiting on? Why is httpx's read timeout not enough to bound a fetch?

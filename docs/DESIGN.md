@@ -170,3 +170,54 @@ Every rule is idempotent: `normalize(normalize(u)) == normalize(u)` is tested ov
 **Trade-off (soft caps):** admission reads counts, then the caller inserts. Two workers completing pages at the same moment can both read 499 and both insert, so a crawl can end slightly over 500. It is bounded: by about one page's links per concurrent worker. Making it exact would need every enqueue to lock the crawl row, which serializes all completions of a crawl (the same reason D7 rejects a counter on the crawl row). These caps protect us from infinity, not from 503, so soft is the right price. Inside one transaction the counts do include its own earlier uncommitted inserts, so one page with 1,000 links cannot blow through the cap on its own.
 
 **Alternatives:** a Bloom filter or in-memory set per crawl (per-process, lost on crash); pattern-matching known traps like calendars (fragile, and every site's calendar looks different).
+
+## D11. Concurrency model: worker loops, one shared client, a semaphore, timeouts everywhere (Phase 4)
+
+**Decision:** one worker process runs N asyncio worker loops (claim, fetch, complete). They share one `httpx.AsyncClient` (one connection pool), and a semaphore caps how many HTTP requests are in flight at once. Every network wait has a timeout: httpx's per-operation timeout, plus an `asyncio.timeout` deadline around each whole fetch attempt (`fetch(..., deadline_seconds=...)`). Groups of concurrent work use `bounded_gather` (a semaphore plus `asyncio.TaskGroup`), never bare `gather`. Scaling out means more worker *processes*; the database coordinates them (D1-D7).
+
+**Alternatives:** threads (`ThreadPoolExecutor` with `requests`); one process per request; plain `asyncio.gather` with no limit.
+
+**Why:**
+- A crawler spends nearly all its time waiting on the network. One event loop can keep hundreds of requests waiting at once for the memory of a few hundred coroutine frames; a thread per request costs a stack (~1 MB reserved by default on Windows) and OS scheduling.
+- With asyncio, switches happen only at `await`, so code between awaits cannot be interrupted by another task in the same process. Threads can be preempted anywhere, so shared counters and caches need locks.
+- **One shared client** reuses TCP and TLS connections (keep-alive). A client per request pays a new handshake every time; a client that is never closed leaks a socket every time (`python -m driftwatch.demos.leak_demo`: 20 requests, 20 open sockets).
+- **The semaphore** bounds the load we put on our own machine (sockets, memory) independently of how many jobs are claimable. Politeness toward the *site* is a separate mechanism (D3, D12).
+- **Two layers of timeout:** httpx's timeout is per socket operation, so a server trickling a byte every few seconds never trips it. The lease rule (D5) assumes one attempt takes at most `fetch_timeout_seconds`, so the whole attempt gets an `asyncio.timeout` deadline. A wait with no timeout is a hang waiting to happen (`python -m driftwatch.demos.hang_demo`).
+- **`bounded_gather` instead of `gather`:** if one task in a plain `gather` fails, the others keep running in the background, still holding connections, with nobody waiting for them. `TaskGroup` cancels the siblings and waits for them, so no orphan tasks are left behind.
+
+**Trade-offs:** CPU-heavy work (parsing a big page) blocks the loop and every other task in it, heartbeats included. Pages are capped at 5 MB and parsed with a fast C parser (selectolax); if parsing ever shows up as slow, it moves to `asyncio.to_thread`. A single loop uses one CPU core; more cores means more worker processes.
+
+## D12. Politeness: robots.txt, Crawl-delay, back-off, slow-response back-off, honest User-Agent (Phase 4)
+
+**Decision:** all of it is stored in the `domains` row, and every change is a single SQL `UPDATE`:
+- **robots.txt** is parsed by our own RFC 9309 parser (longest match wins, Allow wins ties, `*` and `$` wildcards; our product token's group replaces `*`). It is cached in the domain row for 24 h, so the first job on a domain fetches it and every worker in every process uses the cache.
+- **What a robots.txt failure means** reuses the page policy (`classify`, D13): a 4xx (usually 404) or a permanent failure (DNS, refused, TLS) means "no rules" and is cached; a transient one (5xx, timeout, 429) raises `RobotsUnavailable` so the job is re-queued. After `max_site_retries` failures (counted in the row, shared by all workers) we proceed as allowed rather than stall forever.
+- **Delay:** base = max(robots.txt `Crawl-delay`, our configured floor), capped at 300 s. A 429/503, or a response more than 3x the domain's own average response time (an exponentially weighted moving average, judged only after 5 samples), doubles the delay (at least 1 s, at most 300 s) and pushes the next slot out. Each healthy response halves it, never below the base.
+- **User-Agent:** `Driftwatch/0.1 (website monitor; student project)`, configurable, matched against robots.txt groups by its product token.
+
+**Alternatives:** `urllib.robotparser`; a fixed delay; an in-memory token bucket per domain; ignoring slowness.
+
+**Why:**
+- `urllib.robotparser` applies the first matching rule, so `Disallow: /shop/` followed by `Allow: /shop/public/` blocks the public pages that Google would crawl. Our parser is ~60 lines and every rule is tested.
+- Single-statement updates (`delay = least(delay * 2, cap)`) are atomic in Postgres: two workers backing off the same domain at once both apply, and every process sees the new delay at its next claim. An in-memory bucket would be per-process (D3).
+- A slow response is the earliest sign a server is struggling, often before it starts returning 503. Comparing against the domain's own average, not a fixed threshold, works for fast and slow sites alike.
+- Halving back toward the base (instead of jumping straight back) avoids hammering a server that has only just recovered.
+
+**Trade-offs:** fetching robots.txt is an extra request inside the first job's slot, so once per 24 h one slot carries two requests. A robots.txt change takes up to 24 h to apply. Patterns are matched against the normalized URL, so a pattern written with different percent-encoding may not match. We do not read `Retry-After` yet; the doubling usually exceeds it.
+
+## D13. Failure taxonomy: site failures versus infrastructure failures (Phase 4)
+
+**Decision:** `fetch` never raises for anything the site does; it returns a `FetchResult` with a `FetchError` (`dns`, `refused`, `ssl`, `timeout`, `network`, `too_many_redirects`, `redirect_loop`, `too_large`) or a status code. `classify` maps that to one of four actions with a short, table-driven policy (`tests/crawl/test_classify.py` is the table):
+
+| Result | Action |
+|---|---|
+| 2xx (or `too_large` with its 200, or an unfollowable 3xx) | `ok`: outcome `ok`, or `intermittent` if an in-job retry came first |
+| 404, 410, any other 4xx, 5xx other than below; `dns`, `refused`, `ssl`, `redirect_loop`, `too_many_redirects` | `record_broken` at once (definitive: asking again will not change it) |
+| `timeout`, `network`, 500, 502, 504 | `retry` in this job with exponential backoff, up to `max_site_retries` (2), then `record_broken` |
+| 429, 503 | `polite_backoff`: slow the domain (D12) and re-queue the job, up to `max_site_retries` re-queues, then `record_broken` |
+
+**Two counters, on purpose:** in-job retries (`retries_done`) and polite re-queues (`backoffs_done`, the job's `site_attempts`) are counted separately. Success after a real failure is **intermittent**, because the page did fail. Success after a 429 is plain **ok**, because being rate-limited is the site's policy, not a fault in the page (the fixture's `/ratelimited` must produce no finding). The plan's single counter would have mixed the two, since `reschedule_job` increments `site_attempts`.
+
+**Infrastructure failures are not here:** a worker that dies or stalls is handled by leases and the reaper (D5, D6), counted in `infra_attempts`. A flaky site can never be dead-lettered, and a URL that crashes workers is never reported as a broken link.
+
+**Why `network` was added:** "connected, then the connection broke" (a reset, a malformed response) is transient, unlike "could not connect at all". The plan's enum had no place for it. Any connect failure that is not DNS or TLS maps to `refused`: from the outside, "refused" and "unreachable" look the same, and both are definitive.

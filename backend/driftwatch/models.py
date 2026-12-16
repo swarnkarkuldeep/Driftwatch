@@ -96,6 +96,18 @@ class Domain(Base):
     )
     delay_seconds: Mapped[float] = mapped_column(Float, server_default=text("1.0"))
 
+    # robots.txt cache (crawl/robots.py). robots_fetched_at is NULL until a usable
+    # answer is cached; robots_failures counts consecutive transient failures.
+    robots_txt: Mapped[str | None] = mapped_column(Text)
+    robots_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    robots_status: Mapped[int | None] = mapped_column(Integer)
+    robots_failures: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
+    # Response-time baseline for slow-response back-off (crawl/politeness.py):
+    # an exponentially weighted moving average and how many samples it has seen.
+    avg_response_ms: Mapped[float | None] = mapped_column(Float)
+    response_samples: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
 
 class Job(Base):
     """One URL to fetch within one crawl. The table is both the queue and the dedup set."""
