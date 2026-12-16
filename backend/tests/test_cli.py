@@ -88,3 +88,36 @@ def test_findings_command_runs_as_a_program(fixture_server, test_db):
     proc = run("findings", crawl_id)
     assert proc.returncode == 0, proc.stderr
     assert "broken_link (3)" in proc.stdout and "/missing-page" in proc.stdout  # /missing-page, /gone, external
+
+
+async def test_format_changes_shows_each_diff():
+    from driftwatch.__main__ import format_changes
+    from driftwatch.analysis.content import record_content
+    from tests.analysis.helpers import next_crawl, seed_crawl
+
+    seed = await seed_crawl()
+    async with async_session() as s:
+        await record_content(s, site_id=seed.site_id, crawl_id=seed.crawl_id, url="http://a.test/p", main_text="old")
+        await s.commit()
+    seed = await next_crawl(seed)
+    async with async_session() as s:
+        await record_content(s, site_id=seed.site_id, crawl_id=seed.crawl_id, url="http://a.test/p", main_text="new")
+        await s.commit()
+        out = await format_changes(s, seed.crawl_id)
+    assert "1 page changed" in out
+    assert "http://a.test/p" in out and "-old" in out and "+new" in out
+
+
+async def test_ssl_command_prints_days_left(tmp_path):
+    import asyncio
+    import datetime as dt
+
+    from tests.tls import tls_server
+
+    async with tls_server(tmp_path, not_after=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=9, hours=1)) as port:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "driftwatch", "ssl", f"127.0.0.1:{port}", cwd=BACKEND,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, err = await asyncio.wait_for(proc.communicate(), 60)
+    assert proc.returncode == 0, err.decode()
+    assert f"127.0.0.1:{port}: 9 days left" in out.decode()

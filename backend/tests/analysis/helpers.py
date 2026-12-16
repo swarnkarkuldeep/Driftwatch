@@ -7,7 +7,7 @@ from driftwatch.db import async_session
 from driftwatch.models import Job, JobKind, JobStatus, PageResult
 from tests.queue.helpers import Seed, seed_crawl
 
-__all__ = ["Seed", "add_result", "seed_crawl"]
+__all__ = ["Seed", "add_result", "next_crawl", "seed_crawl"]
 
 HOST = "a.test"
 
@@ -46,3 +46,16 @@ async def add_result(
                          kind=kind, outcome=outcome, status_code=status_code, **values))
         await s.commit()
     return url
+
+
+async def next_crawl(seed: Seed) -> Seed:
+    """Finish the seed's crawl and start the site's next one (same domains)."""
+    from sqlalchemy import text
+
+    async with async_session() as s:
+        await s.execute(text("UPDATE crawls SET status = 'finished' WHERE id = :c"), {"c": seed.crawl_id})
+        crawl_id = (await s.execute(
+            text("INSERT INTO crawls (site_id, status) VALUES (:s, 'running') RETURNING id"), {"s": seed.site_id}
+        )).scalar_one()
+        await s.commit()
+    return Seed(crawl_id, seed.site_id, seed.domain_ids)

@@ -191,3 +191,36 @@ async def test_canonical_target_is_fetched(fixture_server):
         (f"{fixture_server}/seo/broken-canonical", "done"),
         (f"{fixture_server}/seo/canonical-gone", "failed"),
     ]
+
+
+async def test_https_site_gets_one_certificate_check(tmp_path):
+    # Self-signed, expiring in 5 days: the fetch fails verification (an ssl
+    # broken link, on the seed itself), yet the expiry date is still read (D20).
+    import datetime as dt
+
+    from fixture_site.app import create_app
+    from tests.conftest import serve_in_thread
+    from tests.tls import make_cert
+
+    certfile, keyfile = make_cert(tmp_path, not_after=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5, hours=1))
+    with serve_in_thread(create_app(), certfile=certfile, keyfile=keyfile) as base:
+        crawl_id = await crawl(f"{base}/ok")
+    rows = await query("SELECT page_url, type, detail FROM findings WHERE crawl_id = :c ORDER BY type", c=crawl_id)
+    assert [(r.type, r.detail.get("status"), r.detail.get("days_left")) for r in rows] == [
+        ("broken_link", "ssl", None), ("ssl_expiring", None, 5)]
+    assert len(await query("SELECT 1 FROM ssl_checks WHERE crawl_id = :c", c=crawl_id)) == 1
+
+
+async def test_content_change_between_two_crawls(fixture_server):
+    # The phase's stop-and-review scenario: only /changing changed; /noise differs
+    # on every request only by noise, so it must not show up (D19).
+    first = await crawl(f"{fixture_server}/", fast(max_depth=1))
+    async with httpx.AsyncClient() as c:
+        await c.post(f"{fixture_server}/__mutate", params={"fix": "changing"})
+    second = await crawl(f"{fixture_server}/", fast(max_depth=1))
+    assert first != second
+    changes = await query("SELECT url, diff FROM content_snapshots WHERE crawl_id = :c AND diff IS NOT NULL", c=second)
+    assert [r.url for r in changes] == [f"{fixture_server}/changing"]
+    assert "+This is version 2 of the changing page." in changes[0].diff
+    first_snapshots = await query("SELECT count(*) AS n FROM content_snapshots WHERE crawl_id = :c", c=first)
+    assert first_snapshots[0].n > 10  # every parsed page got its first snapshot

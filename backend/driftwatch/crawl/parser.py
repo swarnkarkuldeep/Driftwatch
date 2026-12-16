@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from selectolax.lexbor import LexborHTMLParser
 
+from driftwatch.analysis.content import main_text_from_tree
 from driftwatch.crawl.links import effective_base, links_from_tree
 from driftwatch.crawl.normalize import normalize_url
 
@@ -20,7 +21,6 @@ from driftwatch.crawl.normalize import normalize_url
 _META_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.I)
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([A-Za-z0-9_.:-]+)", re.I)
 _UTF8_BOM = b"\xef\xbb\xbf"
-_NOT_TEXT = "script, style, noscript, template"
 
 
 @dataclass
@@ -32,7 +32,7 @@ class ParsedPage:
     robots_meta: str | None = None  # <meta name="robots"> content, lower-cased
     canonical: str | None = None  # absolute, normalized
     links: list[str] = field(default_factory=list)  # from <a href>, absolute, normalized, unique
-    main_text: str = ""  # visible text, whitespace collapsed (Phase 7 refines this)
+    main_text: str = ""  # main content, one line per block, not yet noise-normalized (content.py, D19)
 
 
 def parse_page(body: bytes, content_type: str | None, base_url: str) -> ParsedPage:
@@ -54,7 +54,7 @@ def parse_page(body: bytes, content_type: str | None, base_url: str) -> ParsedPa
             missing_alt.append((normalize_url(src, base=base) or src) if src else "")
 
     links = links_from_tree(tree, base_url)
-    main_text = _visible_text(tree)  # last: it removes script/style nodes from the tree
+    main_text = main_text_from_tree(tree)  # last: it removes nodes from the tree
     return ParsedPage(
         title=_clean(title_node.text() if title_node else None),
         meta_description=_clean(meta.get("description")),
@@ -95,15 +95,6 @@ def _meta_contents(tree: LexborHTMLParser) -> dict[str, str]:
         if name and name not in found:
             found[name] = node.attributes.get("content") or ""
     return found
-
-
-def _visible_text(tree: LexborHTMLParser) -> str:
-    root = tree.body
-    if root is None:
-        return ""
-    for node in root.css(_NOT_TEXT):
-        node.decompose()
-    return " ".join(root.text(separator=" ").split())
 
 
 def _clean(value: str | None, *, lower: bool = False) -> str | None:

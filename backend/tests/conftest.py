@@ -95,7 +95,7 @@ async def session(clean_db):
 
 
 @contextmanager
-def serve_in_thread(app: Starlette) -> Iterator[str]:
+def serve_in_thread(app: Starlette, *, certfile=None, keyfile=None) -> Iterator[str]:
     """Run `app` under uvicorn in a background thread; yield its base URL.
 
     The server gets its own thread and its own event loop, so it keeps serving
@@ -106,7 +106,8 @@ def serve_in_thread(app: Starlette) -> Iterator[str]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+    tls = {"ssl_certfile": str(certfile), "ssl_keyfile": str(keyfile)} if certfile else {}
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off", **tls))
     thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
     thread.start()
     deadline = time.monotonic() + 10
@@ -115,7 +116,7 @@ def serve_in_thread(app: Starlette) -> Iterator[str]:
             raise RuntimeError("fixture server failed to start")
         time.sleep(0.01)
     try:
-        yield f"http://127.0.0.1:{port}"
+        yield f"{'https' if certfile else 'http'}://127.0.0.1:{port}"
     finally:
         server.should_exit = True
         thread.join(timeout=10)

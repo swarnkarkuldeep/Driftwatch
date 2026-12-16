@@ -7,6 +7,8 @@ Fetch-outcome findings, and where each is reported:
   redirect_chain_too_long  on the URL that starts a chain of more than 2 hops
   redirect_loop            on the URL whose chain repeats a URL
   intermittent             on the page that failed, then worked on a retry
+  slow_page                on the page, against its own history (perf.py, D18)
+  ssl_expiring             on https://<host>/, fewer than 14 days left or expired (D20)
 plus the SEO checks in seo.py. A broken URL nobody links to (a canonical or a
 redirect target) is reported where it is used, not as a broken link.
 
@@ -14,11 +16,15 @@ Dead jobs are not findings: a URL that crashed our workers says nothing about
 the site (spec 5.6). They are listed separately by `dead_jobs`.
 """
 
+from statistics import median
+
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from driftwatch.analysis.perf import HISTORY, slow_threshold
 from driftwatch.analysis.seo import FindingDraft, crawl_seo_findings, page_seo_findings
+from driftwatch.analysis.ssl_check import WARNING_DAYS, days_left
 from driftwatch.models import Finding, Job, JobStatus
 
 MAX_CLEAN_HOPS = 2  # a chain of more than 2 hops is a finding (spec)
@@ -44,6 +50,30 @@ _REDIRECTS = text(
     SELECT url, final_url, chain, error FROM page_results
      WHERE crawl_id = :c
        AND (jsonb_array_length(chain) > :hops OR error IN ('redirect_loop', 'too_many_redirects'))
+    """
+)
+
+# Each healthy page of this crawl, with its response times from the site's
+# previous HISTORY crawls (crawl ids grow with time). Only clean 2xx results
+# count, here and in the history: a timeout is not a response time.
+_HEALTHY = "r.kind = 'page' AND r.outcome = 'ok' AND r.status_code BETWEEN 200 AND 299 AND r.response_ms IS NOT NULL"
+_TIMINGS = text(
+    f"""
+    WITH cur AS (
+        SELECT r.url, r.response_ms FROM page_results r WHERE r.crawl_id = :c AND {_HEALTHY}
+    ), past AS (
+        SELECT r.url, r.response_ms,
+               row_number() OVER (PARTITION BY r.url ORDER BY r.crawl_id DESC) AS n
+          FROM page_results r
+          JOIN crawls k ON k.id = r.crawl_id
+         WHERE k.site_id = (SELECT site_id FROM crawls WHERE id = :c)
+           AND r.crawl_id < :c AND {_HEALTHY}
+           AND r.url IN (SELECT url FROM cur)
+    )
+    SELECT cur.url, cur.response_ms,
+           coalesce(array_agg(past.response_ms) FILTER (WHERE past.url IS NOT NULL), '{{}}') AS history
+      FROM cur LEFT JOIN past ON past.url = cur.url AND past.n <= :history
+     GROUP BY cur.url, cur.response_ms
     """
 )
 
@@ -80,6 +110,21 @@ async def fetch_findings(session: AsyncSession, crawl_id: int) -> list[FindingDr
         text("SELECT url FROM page_results WHERE crawl_id = :c AND outcome = 'intermittent'"), params
     ):
         drafts.append(FindingDraft(url, "intermittent"))
+
+    for url, ms, history in await session.execute(_TIMINGS, {**params, "history": HISTORY}):
+        threshold = slow_threshold(history)
+        if threshold is not None and ms > threshold:
+            detail = {"ms": round(ms), "median_ms": round(median(history)),
+                      "threshold_ms": round(threshold), "samples": len(history)}
+            drafts.append(FindingDraft(url, "slow_page", "", detail))
+
+    for host, not_after, checked_at in await session.execute(
+        text("SELECT host, not_after, checked_at FROM ssl_checks WHERE crawl_id = :c AND not_after IS NOT NULL"), params
+    ):
+        left = days_left(not_after, checked_at)
+        if left < WARNING_DAYS:
+            detail = {"days_left": left, "not_after": not_after.isoformat()}
+            drafts.append(FindingDraft(f"https://{host}/", "ssl_expiring", "", detail))
     return drafts
 
 

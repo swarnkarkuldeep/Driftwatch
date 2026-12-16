@@ -5,6 +5,10 @@
         finishes, print a summary.
     uv run python -m driftwatch findings <crawl_id>
         List a finished crawl's findings, grouped by type, and its dead jobs.
+    uv run python -m driftwatch changes <crawl_id>
+        Show the content diffs of pages that changed since the site's previous crawl.
+    uv run python -m driftwatch ssl <host[:port]>
+        Print how many days the host's TLS certificate has left.
     uv run python -m driftwatch worker [--workers N] [--id NAME]
         Run a worker until interrupted. Start several, in several terminals or
         machines, against one database: they coordinate through Postgres alone.
@@ -18,11 +22,13 @@ import logging
 import os
 import socket
 import sys
+from datetime import datetime, timezone
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from driftwatch.analysis.findings import dead_jobs
+from driftwatch.analysis.ssl_check import certificate_not_after, days_left, split_netloc
 from driftwatch.config import Settings
 from driftwatch.crawl.report import CrawlReport, crawl_report
 from driftwatch.crawl.worker import crawl_until_finished, run_worker
@@ -77,6 +83,38 @@ async def format_findings(session: AsyncSession, crawl_id: int) -> str:
     return "\n".join(out).rstrip() + "\n"
 
 
+async def format_changes(session: AsyncSession, crawl_id: int) -> str:
+    rows = (await session.execute(
+        text("SELECT url, diff FROM content_snapshots WHERE crawl_id = :c AND diff IS NOT NULL ORDER BY url"),
+        {"c": crawl_id})).all()
+    out = [f"Crawl {crawl_id}: {len(rows)} page{'' if len(rows) == 1 else 's'} changed", ""]
+    for row in rows:
+        out += [row.url, row.diff, ""]
+    return "\n".join(out).rstrip() + "\n"
+
+
+async def _changes(args: argparse.Namespace) -> int:
+    settings = Settings()
+    init_engine(settings.database_url)
+    try:
+        async with async_session() as session:
+            print(await format_changes(session, args.crawl_id))
+    finally:
+        await get_engine().dispose()
+    return 0
+
+
+async def _ssl(args: argparse.Namespace) -> int:
+    host, port = split_netloc(args.host)
+    not_after = await certificate_not_after(host, port)
+    if not_after is None:
+        print(f"{args.host}: no TLS handshake (unreachable, or not serving TLS)")
+        return 1
+    left = days_left(not_after, datetime.now(timezone.utc))
+    print(f"{args.host}: {left} days left (expires {not_after:%Y-%m-%d %H:%M} UTC)")
+    return 0
+
+
 async def _findings(args: argparse.Namespace) -> int:
     settings = Settings()
     init_engine(settings.database_url)
@@ -128,6 +166,10 @@ def main(argv: list[str] | None = None) -> int:
     crawl.add_argument("--delay", type=float, help="default per-domain delay in seconds (default 1)")
     findings = sub.add_parser("findings", help="list a finished crawl's findings")
     findings.add_argument("crawl_id", type=int)
+    changes = sub.add_parser("changes", help="show content diffs found by a crawl")
+    changes.add_argument("crawl_id", type=int)
+    ssl_cmd = sub.add_parser("ssl", help="days until a host's TLS certificate expires")
+    ssl_cmd.add_argument("host", help="host or host:port (default port 443)")
     worker = sub.add_parser("worker", help="run a worker until interrupted")
     worker.add_argument("--workers", type=int, default=8)
     worker.add_argument("--id", help="worker id prefix (default host-pid)")
@@ -135,7 +177,8 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
-        command = {"crawl": _crawl, "findings": _findings, "worker": _worker}[args.command]
+        command = {"crawl": _crawl, "findings": _findings, "changes": _changes, "ssl": _ssl, "worker": _worker}[
+            args.command]
         return asyncio.run(command(args))
     except KeyboardInterrupt:
         return 130

@@ -309,3 +309,63 @@ Within one job, redirects are followed by hand (D13; chains over 2 hops and loop
 **Alternatives:** findings computed on read (no table: every comparison would redo every crawl's analysis); a finding per broken URL instead of per linking page (hides how many pages need fixing); a natural-key unique index on the three text columns (breaks on long titles).
 
 **Trade-offs:** finding broken links uses `links ? url` on JSONB, which no index serves: fine at hundreds of pages, the first query to change at many thousands (a `page_links` table). A title change on a duplicate group makes it a new finding (the text is in the identity). Two titles that differ only in letter case are not treated as duplicates.
+
+## D18. Slowness: each page against its own history, with median and MAD (Phase 7)
+
+**Decision:** a page is slow when its response time is above
+
+```
+threshold = max(median + 3 x spread, median + 200 ms)
+spread    = max(1.4826 x MAD, 10% of median)
+```
+
+computed over that page's last 20 healthy results (2xx, outcome `ok`) from earlier crawls of the same site. With fewer than 5 past results there is no judgement at all. A slow page gets a `slow_page` finding whose detail says the time, the median, the threshold and how many samples it rests on.
+
+**Why each part:**
+- **Its own history, not a global threshold.** A search page that always takes 1.2 s is not slow at 1.3 s; a static page that always takes 80 ms is slow at 900 ms.
+- **Median and MAD instead of mean and standard deviation.** One past 5 s outage would drag the mean up and blow up the standard deviation, so a real 4x slowdown later would pass unnoticed (`test_one_past_outlier_does_not_shift_baseline`). The median ignores a minority of outliers; MAD is the median of the distances from it.
+- **1.4826 x MAD** estimates the standard deviation for normal data, so "3 x spread" reads like the familiar three-sigma rule.
+- **10% floor:** identical history has MAD 0, and any jitter would alert.
+- **200 ms floor:** 10 ms to 40 ms is 4x slower and nobody notices.
+- **Last 20, healthy only:** recent enough to follow a site that got permanently faster or slower; a timeout is not a response time.
+
+**Alternatives:** a fixed threshold (wrong for most pages); mean and standard deviation (outlier-sensitive); percentiles across the whole site (a slow page hides among slow pages).
+
+**Trade-offs:** a site that gets slower gradually never alerts (the baseline drifts with it). The 20 results come from 20 crawls, so a new page waits 5 crawls for its first judgement. Response time is measured by our worker, from one place, so network hiccups between us and the site count too.
+
+## D19. Content change detection: extract, strip listed noise, hash, diff (Phase 7)
+
+**Decision:** for every parsed 2xx page, take its main text, normalize it, hash it, and compare with the page's latest snapshot (`content_snapshots`, keyed by site and URL). Same hash: nothing is stored. Different (or first ever): store the normalized text, with a unified line diff against the previous text. `python -m driftwatch changes <crawl_id>` shows the diffs. Content changes are *not* findings: a change is news, not a problem, and has no "fixed".
+
+**Extraction rules** (each removes something that changes without the page's content changing):
+
+| rule | removes | why |
+|---|---|---|
+| `script`, `style`, `noscript`, `template` | code and markup | not text a reader sees (the `/noise` page's per-request script) |
+| comments | `<!-- -->` | never text (selectolax leaves them out) |
+| `nav`, `header`, `footer`, `aside` | site chrome | a new menu entry or footer year is not this page changing |
+| `[hidden]`, `[aria-hidden=true]`, `style="display:none"` | hidden elements | readers never see them (tracking pixels, icon fonts) |
+| prefer `<main>`, then `<article>`, then `<body>` | everything outside the main content | sidebars and widgets |
+| source whitespace collapsed; only block elements break lines | re-wrapped HTML | a newline in HTML source renders as a space |
+
+**Noise rules** (`NOISE_RULES` in `content.py`, applied to each line in this order; every rule has a test, enforced by `test_every_noise_rule_has_a_test`): ISO datetimes (`2026-12-16T21:30:05Z`), ISO dates, month-name dates both orders (`December 16, 2026`, `16 Dec 2026`), slash dates (`16/12/2026`; slashes only, so version `1.2.10` survives), relative times (`5 minutes ago`, `just now`), clock times (`9:42 PM`). Then whitespace is collapsed and empty lines dropped.
+
+**Why:** a hash makes "unchanged" cheap (no row, no diff) and exact. Every rule is one line someone can read, so a wrong "changed" or "unchanged" can be traced to the rule responsible. Spec 5.7 asked for exactly this: no fuzzy similarity, no ML.
+
+**Alternatives:** similarity thresholds (what does 93% similar mean?); hashing the raw HTML (every CSRF token is a change); DOM diffing (complex, and still needs the same noise rules).
+
+**Trade-offs:** a change *only* in a date or time is invisible (an event moved from 16 to 18 December). `<pre>` loses its internal whitespace. A site whose main content sits outside `<main>`/`<article>` alongside chrome without semantic tags gets its chrome compared too. Snapshots store full text (only on change), which is also exactly the input a future full-text search index needs.
+
+## D20. SSL expiry: one handshake per HTTPS host per crawl, as a side step (Phase 7)
+
+**Decision:** the first worker to fetch a page on an HTTPS host in a crawl also checks that host's certificate. It claims the check by inserting `(crawl_id, host)` into `ssl_checks` (`ON CONFLICT DO NOTHING RETURNING id`); only the worker whose insert returned a row opens the TLS connection, then stores `not_after`. Fewer than 14 days left (or already expired) is an `ssl_expiring` finding on `https://<host>/`. `python -m driftwatch ssl <host[:port]>` runs the same check by hand.
+
+**Why each part:**
+- **Not a queue job type** (spec 10a item 6): it is one handshake per host, and a job type would need its own claim, retry and completion rules for no gain.
+- **The unique key is the lock.** Eight workers asking at once produce one handshake (`test_each_host_checked_once_per_crawl_however_many_workers_ask`), across processes, with no lock held during the network call.
+- **Done before the page job completes.** While the job is running the crawl cannot finish, so the crawl's findings (recorded at finish, D17) always see the result.
+- **Read without verification.** We want the expiry date even of an expired, self-signed or wrong-name certificate. Validity is the fetcher's business (an `ssl` broken link). Python's `ssl` module gives no fields for an unverified certificate, so the raw DER bytes are parsed with `cryptography` (the one dependency this phase added).
+- **Days counted from when we checked** (`checked_at`), rounded down: expired an hour ago is -1, not 0, and recording findings later does not change the number.
+- **Bounded by the fetch timeout,** so one handshake never takes longer than one fetch attempt; the heartbeat keeps the lease alive meanwhile (it is not added to the lease budget).
+
+**Trade-offs:** if the worker dies between claiming and storing, that crawl has no SSL result for the host (the row stays with `checked_at` NULL; the next crawl checks again). Only hosts the crawl fetched pages on are checked; external link hosts are not (not the owner's certificates).

@@ -4,6 +4,7 @@ links, and never raise, whatever the page looks like."""
 import httpx
 import pytest
 
+from driftwatch.analysis.content import normalize_text
 from driftwatch.crawl.parser import ParsedPage, parse_page
 from fixture_site.app import MALFORMED, create_app
 
@@ -91,6 +92,8 @@ def test_images_missing_alt_counts_empty_alt_as_ok():
     assert parse_page(html, "text/html", BASE).images_missing_alt == ["http://e.test/c.png", ""]
 
 
-def test_main_text_skips_scripts_and_styles_and_collapses_whitespace():
+def test_main_text_skips_scripts_and_styles_one_line_per_block():
+    # main_text keeps block structure (a line per paragraph) for line diffs;
+    # whitespace and noise are normalized later by content.normalize_text (D19).
     html = b"<body><style>p{}</style><p>One\n\n  two</p><script>var x=1;</script><noscript>no</noscript><p>three</p></body>"
-    assert parse_page(html, "text/html", BASE).main_text == "One two three"
+    assert normalize_text(parse_page(html, "text/html", BASE).main_text) == "One two\nthree"

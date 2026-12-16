@@ -222,3 +222,37 @@ class Finding(Base):
     detail: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'"))
     identity: Mapped[str] = mapped_column(String(32), Computed(FINDING_IDENTITY_SQL, persisted=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class SslCheck(Base):
+    """One certificate check per HTTPS host per crawl (D20). The row is inserted
+    first, as the claim; `checked_at` is set when the handshake is done, and
+    `not_after` stays NULL if it failed."""
+
+    __tablename__ = "ssl_checks"
+    __table_args__ = (UniqueConstraint("crawl_id", "host", name="uq_ssl_checks_crawl_host"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    crawl_id: Mapped[int] = mapped_column(ForeignKey("crawls.id", ondelete="CASCADE"))
+    host: Mapped[str] = mapped_column(Text)  # netloc: host, or host:port
+    not_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ContentSnapshot(Base):
+    """A page's normalized main text, stored only when it differs from the page's
+    previous snapshot (D19). `diff` is the line diff against that previous one,
+    NULL for a page's first snapshot. The text is also what a later full-text
+    search index would be built from."""
+
+    __tablename__ = "content_snapshots"
+    __table_args__ = (Index("ix_content_snapshots_site_url", "site_id", "url", "id"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    site_id: Mapped[int] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"))
+    crawl_id: Mapped[int] = mapped_column(ForeignKey("crawls.id", ondelete="CASCADE"), index=True)
+    url: Mapped[str] = mapped_column(Text)
+    content_hash: Mapped[str] = mapped_column(String(64))
+    text: Mapped[str] = mapped_column(Text)
+    diff: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

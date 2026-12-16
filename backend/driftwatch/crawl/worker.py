@@ -25,7 +25,9 @@ from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from driftwatch.analysis.content import record_content
 from driftwatch.analysis.findings import record_findings
+from driftwatch.analysis.ssl_check import ensure_ssl_checked
 from driftwatch.config import Settings
 from driftwatch.crawl.classify import Action, Classification, classify
 from driftwatch.crawl.fetcher import FetchError, FetchResult, fetch
@@ -192,6 +194,11 @@ async def _crawl_page(ctx: WorkerContext, job: ClaimedJob, worker_id: str) -> No
             await _finalize(job.crawl_id)
             return
 
+    if parts.scheme == "https":
+        # Once per host per crawl; only the first worker to ask goes to the network.
+        # Done while this job is still running, so the crawl cannot finish first (D20).
+        await ensure_ssl_checked(job.crawl_id, parts.netloc, timeout=s.fetch_timeout_seconds)
+
     result, verdict = await _fetch_with_retries(ctx, job)
     if verdict.action is Action.polite_backoff:
         await _back_off(job, worker_id)
@@ -199,7 +206,7 @@ async def _crawl_page(ctx: WorkerContext, job: ClaimedJob, worker_id: str) -> No
 
     # Does the page we ended up on belong to this crawl? Decided before parsing,
     # so we only spend CPU on pages whose content we will keep.
-    netlocs = await _internal_netlocs(job.crawl_id)
+    site_id, netlocs = await _crawl_scope(job.crawl_id)
     final_netloc = urlsplit(result.final_url).netloc
     seed_moved = job.depth == 0 and bool(result.chain) and final_netloc not in netlocs
     internal = final_netloc in netlocs or seed_moved
@@ -233,6 +240,13 @@ async def _crawl_page(ctx: WorkerContext, job: ClaimedJob, worker_id: str) -> No
                 session.add(_result(job, result.final_url, target, outcome=verdict.outcome,
                                     parsed=parsed, job_id=target_id))
         session.add(_result(job, job.url, result, outcome=verdict.outcome, parsed=own_content))
+
+        if parsed is not None and result.status_code is not None and 200 <= result.status_code < 300:
+            # Content snapshot, under the URL that has the content (D19). An error
+            # page's text is not the page's content, so only 2xx pages count.
+            content_url = job.url if own_content is not None else result.final_url
+            await record_content(session, site_id=site_id, crawl_id=job.crawl_id, url=content_url,
+                                 main_text=parsed.main_text)
 
         if parsed is not None:
             # The canonical URL is followed like a link: the site says it is the
@@ -358,11 +372,13 @@ async def _insert_redirect_target(session: AsyncSession, job: ClaimedJob, url: s
     return target_id
 
 
-async def _internal_netlocs(crawl_id: int) -> list[str]:
+async def _crawl_scope(crawl_id: int) -> tuple[int, list[str]]:
+    """The crawl's site and its internal host set."""
     async with async_session() as session:
-        return (
-            await session.execute(text("SELECT internal_netlocs FROM crawls WHERE id = :c"), {"c": crawl_id})
-        ).scalar_one()
+        row = (
+            await session.execute(text("SELECT site_id, internal_netlocs FROM crawls WHERE id = :c"), {"c": crawl_id})
+        ).one()
+    return row.site_id, row.internal_netlocs
 
 
 async def _finalize(crawl_id: int) -> None:
