@@ -13,6 +13,7 @@ crawler following links can never trigger them.
 """
 
 import asyncio
+import os
 import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -421,8 +422,10 @@ async def stats(request: Request) -> JSONResponse:
 class RecordArrivals:
     """ASGI middleware: log every non-control request's arrival time, per Host header.
 
-    Uses time.monotonic() (never jumps backwards), so gaps between arrivals are
-    exact; the absolute value means nothing outside this process.
+    Uses time.perf_counter(): monotonic (never jumps backwards) and high
+    resolution. time.monotonic() ticks only every ~15.6 ms on Windows, too coarse
+    for checking gaps of tens of milliseconds. The absolute value means nothing
+    outside this process.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -437,10 +440,30 @@ class RecordArrivals:
                     "path": scope["path"],
                     "query": scope["query_string"].decode(),
                     "method": scope["method"],
-                    "t": time.monotonic(),
+                    "t": time.perf_counter(),
                 }
             )
         await self.app(scope, receive, send)
+
+
+# --- generated site (benchmarks) ------------------------------------------------
+
+GEN_FANOUT = 10
+
+
+async def generated(request: Request) -> Response:
+    """Page n of a clean generated site of `gen_pages` pages. Page n links to pages
+    10n+1 .. 10n+10, so every page is reachable from /gen/0 within log10(N) hops
+    (well under the crawler's max depth even for 10,000 pages)."""
+    n = request.path_params["n"]
+    total = request.app.state.gen_pages
+    if n >= total:
+        return HTMLResponse(page("Not found", "<p>No such page.</p>"), status_code=404)
+    children = range(GEN_FANOUT * n + 1, min(GEN_FANOUT * n + GEN_FANOUT, total - 1) + 1)
+    links = "".join(f'<li><a href="/gen/{c}">Page {c}</a></li>' for c in children)
+    body = (f"<p>Generated page {n} of {total}, for benchmarking the crawler.</p>"
+            f"<p>{'Some steady text for the content extractor. ' * 20}</p><ul>{links}</ul>")
+    return HTMLResponse(page(f"Generated page {n}", body))
 
 
 # --- assembly --------------------------------------------------------------
@@ -449,8 +472,10 @@ Endpoint = Callable[[Request], Awaitable[Response]]
 
 
 def create_app(
-    crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BASE, *, disallow_all: bool = False
+    crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BASE, *, disallow_all: bool = False,
+    gen_pages: int | None = None,
 ) -> Starlette:
+    """`gen_pages`: size of the generated site under /gen/{n} (default: FIXTURE_PAGES, else 1000)."""
     routes: list[Route] = []
     problems: dict[str, set[str]] = {}
 
@@ -496,6 +521,7 @@ def create_app(
     add("/malformed", malformed, "parser_edge_cases")
     add("/special-links", special_links, "parser_edge_cases")
     add("/__expected", expected)
+    add("/gen/{n:int}", generated)
     add("/__stats", stats)
     add("/__reset", reset, methods=["POST"])
     add("/__mutate", mutate, methods=["POST"])
@@ -503,6 +529,7 @@ def create_app(
     app = Starlette(routes=routes, middleware=[Middleware(RecordArrivals)])
     app.state.fixture = FixtureState()
     app.state.crawl_delay = crawl_delay
+    app.state.gen_pages = gen_pages if gen_pages is not None else int(os.environ.get("FIXTURE_PAGES", "1000"))
     app.state.disallow_all = disallow_all
     app.state.external_base = external_base.rstrip("/")
     app.state.problem_routes = problems

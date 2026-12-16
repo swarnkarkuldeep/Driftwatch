@@ -16,8 +16,9 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8800)
     parser.add_argument("--crawl-delay", type=float, default=0, help="Crawl-delay advertised in robots.txt")
     parser.add_argument("--external-base", default=DEFAULT_EXTERNAL_BASE)
+    parser.add_argument("--gen-pages", type=int, default=None, help="size of /gen/{n} (default FIXTURE_PAGES or 1000)")
     args = parser.parse_args()
-    app = create_app(crawl_delay=args.crawl_delay, external_base=args.external_base)
+    app = create_app(crawl_delay=args.crawl_delay, external_base=args.external_base, gen_pages=args.gen_pages)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 

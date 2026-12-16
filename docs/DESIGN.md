@@ -71,7 +71,7 @@ If step 2 finds nothing, roll back so the slot is not spent.
 - `claim_job` returning `None` means "nothing claimable *right now*", not "queue empty": domains other workers have locked are skipped, and domains inside their delay are not due. Callers sleep and retry; completion is decided separately (D7).
 - The slot is reserved at claim time, so it spaces *claims*; the HTTP request goes out a few milliseconds later, with a little jitter. The rate-limit test therefore allows a small tolerance.
 - A worker that crashes right after reserving wastes one slot. Harmless.
-- Batching more than one job per claim only makes sense across different domains; several jobs from one domain would defeat the limit. Default batch size is 1 (Phase 11 benchmarks larger).
+- Batching more than one job per claim only makes sense across different domains; several jobs from one domain would defeat the limit. Claims are one job at a time; batching was not built, because on one domain it would not raise throughput (the slot is the limit) and across domains the claim is not the bottleneck (D27).
 
 ## D4. Deduplication is a unique constraint (Phase 1)
 
@@ -479,3 +479,28 @@ RETURNING id
 - Dark mode has its own palette steps (a toggle, defaulting to the system setting). Focus rings are visible, reduced motion is respected, and the layout goes down to phone width (the table becomes cards; health comes first).
 
 **Why:** the owner picked the reference. The navy tint, the tank and the dashed "unverified" ring tie it to this product, so it doesn't read as a generic admin template.
+
+## D27. Benchmark methodology (Phase 11)
+
+**Decision:** `uv run python -m bench.run --pages N` (`backend/bench/run.py`):
+- **Fixture in its own process**, serving a generated site of N clean pages under `/gen/{n}`. Page n links to pages 10n+1 to 10n+10, so 10,000 pages are 4 hops deep, well within the depth limit. Separate processes keep the server from competing with the workers for one GIL, which would distort both timings and gaps.
+- **Its own database** (`driftwatch_bench`, created and migrated on first use). The first runs used the dev database, and the Compose `worker` container, which was running, claimed the benchmark's jobs and fetched them from inside Docker, where the fixture's address was unreachable. A benchmark must not share its queue.
+- **Throughput:** no rate limit, 1, 4 and 16 worker loops in one process, timed from crawl start to `finished`, including the analysis at finalization. Pages per second = pages fetched / that time.
+- **Politeness:** a crawl with a per-domain delay. It is checked against the fixture's *own* arrival timestamps (`perf_counter`; `monotonic` ticks every ~15.6 ms on Windows), not the workers' clocks. "Respected" means the D12 guarantee: never three requests inside one delay window, and over the whole crawl no faster than one per delay. It does not mean every gap ≥ delay: a late request (a stalled worker) can make the gap after it short, and the reservation design allows that without letting lateness accumulate. Unit tests feed the check a burst and a too-fast series and expect a failure.
+
+**Results** (Windows 11 laptop, Postgres in Docker, one machine; in the README): about 24 pages/s with 1 loop, 33 with 4, and no gain at 16. The rate limit was respected at a 20 ms delay, with the smallest observed gap 17.4 ms (a late request followed by an on-time one).
+
+**Why throughput flattens:** every page is on one domain. A claim locks that domain's row (`FOR UPDATE SKIP LOCKED`, D3), so claims on one domain are serialized and other loops skip it and back off. Parsing, extraction and the per-page transaction also share one Python process. With many domains, or more worker processes, the loops would overlap. That is the realistic case for a monitor of several sites, and the benchmark's single-domain number is a floor.
+
+**Not measured:** the 10,000-page run (the harness supports `--pages 10000`; it was cut short and dropped to save time), batch claiming (not built: on one domain the slot is the limit, D3) and multi-process scaling (`docker compose up --scale worker=N`), which would need the fixture reachable from the containers.
+
+## D28. Known limitations (Phase 11)
+
+- **No pruning.** Crawl rows (jobs, page results, findings, snapshots) are kept forever; the owner chose this. A real deployment would keep the last N crawls per site, or summarize older ones. Indexes are per crawl, so growth slows nothing until disk does.
+- **No JavaScript rendering.** Pages are parsed as served; content built by client-side scripts is invisible. Rendering would need a headless browser per worker: much more CPU and memory, and a new failure class.
+- **One Postgres.** The queue, rate limits and results share one database. It is the coordination point by design (D1), and also the single point of failure and the throughput ceiling. Scaling out would partition by domain.
+- **SSE by polling.** Each open progress stream runs two counts a second (D24). Fine for one user; many viewers would need one shared LISTEN/NOTIFY listener.
+- **robots.txt on 5xx.** A transient robots failure (5xx, timeout, 429) re-queues the job; after `max_site_retries` failures the crawl proceeds as if allowed, rather than stall a site forever. RFC 9309 suggests treating a long-unreachable robots.txt as "disallow all"; we chose availability, and the choice is in one place (`crawl/robots.py`).
+- **Single user.** No accounts or auth; the API trusts whoever can reach it. Keep it on localhost or behind your own auth.
+- **Throughput per domain** is bounded by one claim at a time per domain (D27), which is intended: politeness first.
+- **Scheduling precision.** A crawl can start up to one scheduler interval (30 s) late, and intervals count from the start of the previous crawl (D23).
