@@ -191,7 +191,7 @@ async def _worker(args: argparse.Namespace) -> int:
     worker_id = args.id or f"{socket.gethostname()}-{os.getpid()}"
     logging.getLogger(__name__).info("worker %s starting %d loops", worker_id, args.workers)
     try:
-        await run_worker(settings, concurrency=args.workers, worker_id=worker_id, stop=asyncio.Event())
+        await run_worker(settings, concurrency=args.workers, worker_id=worker_id, stop=asyncio.Event(), schedule=True)
     finally:
         await get_engine().dispose()
     return 0

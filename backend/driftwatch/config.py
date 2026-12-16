@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     # domain. robots.txt Crawl-delay can raise it, never lower it.
     default_domain_delay: float = 1.0
 
+    # How often each worker process looks for sites due a crawl (D23).
+    scheduler_interval_seconds: float = 30
+    # How often the SSE stream re-reads a crawl's progress from the database (D24).
+    sse_interval_seconds: float = 1.0
+
     # Crawl-trap limits (DESIGN D10). Each bounds how many URLs one crawl can
     # generate, whatever the site does.
     max_depth: int = 10  # link hops from the seed

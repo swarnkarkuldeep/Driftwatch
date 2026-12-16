@@ -50,6 +50,7 @@ from driftwatch.queue.completion import finalize_idle_crawls, finalize_if_idle
 from driftwatch.queue.enqueue import enqueue_job, get_or_create_domain
 from driftwatch.queue.lease import complete_job, heartbeat, release_job, reschedule_job
 from driftwatch.queue.reaper import reap_expired
+from driftwatch.scheduler import run_scheduler, start_crawl  # noqa: F401 (start_crawl re-exported)
 
 log = logging.getLogger(__name__)
 
@@ -57,51 +58,6 @@ MAX_HOPS = 5  # a chain over 2 hops is already a finding; 5 is enough to report 
 IDLE_POLL_SECONDS = 0.1  # how long a loop sleeps when no job is claimable
 OUTCOME_STATUS = {"ok": JobStatus.done, "intermittent": JobStatus.done, "broken": JobStatus.failed}
 REDIRECT_ERRORS = {FetchError.redirect_loop, FetchError.too_many_redirects}
-
-
-# --- starting a crawl --------------------------------------------------------
-
-
-async def start_crawl(session: AsyncSession, seed_url: str, settings: Settings) -> int:
-    """Create the site (if new), a running crawl and its seed job. Returns the crawl id.
-
-    If the site already has a running crawl, returns that one instead: the partial
-    unique index (one running crawl per site) makes the insert a no-op, so this
-    holds even when two callers race (spec 10a item 5). Does not commit.
-    """
-    url = normalize_url(seed_url)
-    if url is None:
-        raise ValueError(f"not a crawlable URL: {seed_url!r}")
-    netloc = urlsplit(url).netloc
-
-    site_id = (await session.execute(text("SELECT id FROM sites WHERE url = :u"), {"u": url})).scalar()
-    if site_id is None:
-        site = Site(url=url, name=netloc, interval_seconds=86_400)
-        session.add(site)
-        await session.flush()
-        site_id = site.id
-
-    crawl_id = (
-        await session.execute(
-            insert(Crawl)
-            .values(site_id=site_id, status=CrawlStatus.running, internal_netlocs=[netloc])
-            .on_conflict_do_nothing(index_elements=["site_id"], index_where=text("status = 'running'"))
-            .returning(Crawl.id)
-        )
-    ).scalar_one_or_none()
-    if crawl_id is None:  # already running
-        return (
-            await session.execute(
-                text("SELECT id FROM crawls WHERE site_id = :s AND status = 'running'"), {"s": site_id}
-            )
-        ).scalar_one()
-
-    domain_id = await get_or_create_domain(session, netloc, settings.default_domain_delay)
-    await enqueue_job(
-        session, crawl_id=crawl_id, domain_id=domain_id, url=url, normalized_url=url,
-        kind=JobKind.page, depth=0, path_key=path_key(url),
-    )
-    return crawl_id
 
 
 # --- one job -----------------------------------------------------------------
@@ -437,8 +393,11 @@ def _result(
 # --- the worker process ----------------------------------------------------
 
 
-async def run_worker(settings: Settings, *, concurrency: int, worker_id: str, stop: asyncio.Event) -> None:
-    """Run `concurrency` claim loops and one maintenance task until `stop` is set.
+async def run_worker(
+    settings: Settings, *, concurrency: int, worker_id: str, stop: asyncio.Event, schedule: bool = False
+) -> None:
+    """Run `concurrency` claim loops and one maintenance task until `stop` is set,
+    plus the scheduler loop when `schedule` (the `worker` command; D23).
 
     Each loop has its own worker id (`<worker_id>-<n>`). Fencing compares worker
     ids, so two loops of one process sharing an id could complete each other's
@@ -448,6 +407,8 @@ async def run_worker(settings: Settings, *, concurrency: int, worker_id: str, st
         for n in range(concurrency):
             tg.create_task(_claim_loop(ctx, f"{worker_id}-{n}", stop), name=f"{worker_id}-{n}")
         tg.create_task(_maintenance(settings, stop), name=f"{worker_id}-maintenance")
+        if schedule:
+            tg.create_task(run_scheduler(settings, stop), name=f"{worker_id}-scheduler")
 
 
 async def _claim_loop(ctx: WorkerContext, loop_id: str, stop: asyncio.Event) -> None:

@@ -416,3 +416,39 @@ Weights (points per finding): broken_link 10, redirect_loop 8, timeout 6, broken
 **Alternatives:** a letter grade (less precise to track over time); a count of findings (ignores severity and size); a ratio of clean pages (a page with one missing alt counts like a page with a dead link).
 
 **Trade-offs:** the weights are judgement, not data. The score is for trends on one site, not for comparing sites. Many image findings on one page can outweigh one broken link.
+
+## D23. Scheduler: duplicate-free crawl starts without a lock of our own (Phase 9)
+
+**Decision:** every worker process runs a scheduler loop (every `scheduler_interval_seconds`, default 30). A site is due when it is enabled, has no running crawl, and no crawl of it started within its interval. Starting a crawl is one statement plus the seed job, in one transaction:
+
+```sql
+INSERT INTO crawls (site_id, status, internal_netlocs)
+SELECT s.id, 'running', ARRAY[:netloc] FROM sites s
+ WHERE s.id = :site AND (:force OR <due>)
+ON CONFLICT (site_id) WHERE status = 'running' DO NOTHING
+RETURNING id
+```
+
+"Crawl now" (`trigger_now`, `POST /sites/{id}/trigger`) is the same statement with `force`: it skips the interval and `enabled`, and when a crawl is already running it returns that one (`created: false`).
+
+**Why it is safe with any number of schedulers:** two layers.
+1. The due check and the insert are one statement. Under READ COMMITTED, a statement sees everything committed before it started. So a crawl another scheduler committed earlier makes the site not due.
+2. Two inserts at the same moment cannot see each other (neither is committed). The partial unique index (one running crawl per site, D1) makes the second wait for the first to commit, then `ON CONFLICT DO NOTHING` skips it.
+
+`test_scheduler_racing_an_uncommitted_crawl_skips_the_site` forces case 2 deterministically: one transaction holds an uncommitted crawl while a second scheduler runs. Without `ON CONFLICT`, that test fails with a unique violation. (The 10-concurrent-schedulers test alone did not catch it: the schedulers rarely overlap.) Sites are taken in id order, so schedulers that do wait on each other wait in the same order and cannot deadlock.
+
+**Alternatives:** one dedicated scheduler process (a single point of failure, and a second one started by mistake would double-schedule); an advisory lock around scheduling (works, but adds a lock the database already gives us through the index); cron expressions (the spec asks for fixed intervals).
+
+**Trade-offs:** a crawl can start up to one scheduler interval late. "Started within the interval" counts from start time, so a crawl that runs long pushes the next one less than "interval after it finished" would.
+
+## D24. Live progress: SSE by polling the database (Phase 9)
+
+**Decision:** `GET /api/crawls/{id}/events` is a Server-Sent Events stream. Every `sse_interval_seconds` (default 1) it reads two counts (jobs by status, results by outcome) in a short session of its own and sends a `progress` event. When the crawl is no longer running it sends one `finished` event (status, health, final counts) and ends the stream.
+
+**Why polling, not LISTEN/NOTIFY:** the workers are separate processes; the database is the only thing they share. NOTIFY would need every worker to send a notification per page, plus one dedicated listening connection per API process, fanned out in memory to the open streams. That's more moving parts for a dashboard that refreshes once a second. Two indexed counts per second per open tab cost almost nothing for a single user. Polling also cannot miss an event: each poll reads the current state, not a stream of changes.
+
+**Why SSE, not WebSockets:** data flows one way, server to browser. SSE is plain HTTP, and the browser's `EventSource` reconnects by itself.
+
+**Cleanup on disconnect:** Starlette's `StreamingResponse` waits for `http.disconnect` alongside the generator and cancels the generator when the client leaves. Because each poll's session is an `async with` block that ends before the sleep, an abandoned stream holds no database connection. The test checks this with `dump_tasks()` (nothing of the stream left) and `pool.checkedout() == 0`. A mutation that leaves a background task behind fails it.
+
+**Trade-offs:** progress is up to one interval stale; each open tab costs one query pair per second. At many concurrent viewers, LISTEN/NOTIFY with one shared listener would be the next step.

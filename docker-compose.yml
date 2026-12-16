@@ -1,3 +1,15 @@
+# `docker compose up` runs everything: Postgres, migrations, the API, a worker
+# (which also schedules crawls) and the fixture site to crawl.
+# `docker compose up -d db` runs only Postgres, for local development and tests.
+
+x-backend: &backend
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  image: driftwatch-backend
+  environment:
+    DATABASE_URL: postgresql+asyncpg://driftwatch:driftwatch@db:5432/driftwatch
+
 services:
   db:
     image: postgres:16
@@ -15,6 +27,39 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  api:
+    <<: *backend
+    command: ["uvicorn", "--factory", "driftwatch.api.main:create_app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "driftwatch", "worker", "--workers", "4"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    # Scale out with `docker compose up --scale worker=3`: the queue, rate limits
+    # and scheduler are all coordinated through Postgres, so this is safe.
+
+  fixture:
+    <<: *backend
+    command: ["python", "-m", "fixture_site", "--host", "0.0.0.0", "--port", "8800",
+              "--external-base", "http://fixture-external:8801"]
+    ports:
+      - "8800:8800"
+
+  fixture-external:
+    <<: *backend
+    command: ["python", "-m", "fixture_site", "--host", "0.0.0.0", "--port", "8801"]
 
 volumes:
   dbdata:

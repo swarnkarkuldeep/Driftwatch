@@ -11,6 +11,8 @@ dependencies = [
     "selectolax>=1.0.2",
     "httpx>=0.29.0",
     "cryptography>=43",
+    "fastapi>=0.115",
+    "uvicorn>=0.57.0",
 ]
 
 [dependency-groups]
@@ -18,7 +20,6 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "starlette>=1.10.0",
-    "uvicorn>=0.57.0",
 ]
 
 [build-system]
