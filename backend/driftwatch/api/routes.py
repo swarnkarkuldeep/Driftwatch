@@ -216,6 +216,17 @@ async def crawl_detail(crawl_id: int, session: AsyncSession = Depends(get_sessio
     return dict(crawl._mapping) | {"progress": await crawl_progress(session, crawl_id)}
 
 
+@router.get("/crawls/{crawl_id}/dead")
+async def crawl_dead_jobs(crawl_id: int, session: AsyncSession = Depends(get_session)) -> list[dict]:
+    """Jobs our own infrastructure gave up on (dead-lettered): not findings about the site."""
+    if (await session.execute(text("SELECT 1 FROM crawls WHERE id = :c"), {"c": crawl_id})).first() is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no crawl {crawl_id}")
+    rows = await session.execute(text(
+        "SELECT url, kind, depth, infra_attempts, finished_at FROM jobs "
+        "WHERE crawl_id = :c AND status = 'dead' ORDER BY url"), {"c": crawl_id})
+    return [dict(r._mapping) for r in rows]
+
+
 @router.get("/debug/tasks")
 async def debug_tasks() -> list[str]:
     """Every asyncio task in the API process and what it is waiting on (concurrency-notes part 2)."""

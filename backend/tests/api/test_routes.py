@@ -160,3 +160,19 @@ async def test_debug_tasks_lists_running_tasks():
     async with api_client() as c:
         tasks = (await c.get("/api/debug/tasks")).json()
     assert isinstance(tasks, list) and tasks and all(isinstance(t, str) for t in tasks)
+
+
+async def test_crawl_dead_jobs_listed_apart():
+    seed = await seed_crawl()
+    await add_result(seed, "/a")
+    async with async_session() as s:
+        await s.execute(text(
+            "INSERT INTO jobs (crawl_id, domain_id, url, normalized_url, path_key, kind, depth, status, infra_attempts) "
+            "VALUES (:c, :d, 'http://a.test/crash', 'http://a.test/crash', 'a.test/crash', 'page', 1, 'dead', 3)"),
+            {"c": seed.crawl_id, "d": seed.domain_ids["a.test"]})
+        await s.commit()
+    async with api_client() as c:
+        dead = (await c.get(f"/api/crawls/{seed.crawl_id}/dead")).json()
+        missing = await c.get("/api/crawls/999/dead")
+    assert [(d["url"], d["infra_attempts"]) for d in dead] == [("http://a.test/crash", 3)]
+    assert missing.status_code == 404

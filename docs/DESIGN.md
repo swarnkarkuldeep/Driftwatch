@@ -452,3 +452,30 @@ RETURNING id
 **Cleanup on disconnect:** Starlette's `StreamingResponse` waits for `http.disconnect` alongside the generator and cancels the generator when the client leaves. Because each poll's session is an `async with` block that ends before the sleep, an abandoned stream holds no database connection. The test checks this with `dump_tasks()` (nothing of the stream left) and `pool.checkedout() == 0`. A mutation that leaves a background task behind fails it.
 
 **Trade-offs:** progress is up to one interval stale; each open tab costs one query pair per second. At many concurrent viewers, LISTEN/NOTIFY with one shared listener would be the next step.
+
+## D25. Frontend architecture and API consumption (Phase 10)
+
+**Decision:** a Vite + React + TypeScript single-page app in `frontend/`, styled with Tailwind v4.
+- **Data:** one typed client (`src/api/client.ts`, types in `api/types.ts`) and one small hook, `useApi(load, deps)`, which returns `{data, error, loading, reload}` and lets a newer load win over an older one. No global store: each page loads what it shows, and the site list is loaded once in `App` (sidebar and overview share it).
+- **Routing:** hash routes (`#/`, `#/sites/2`, `#/sites/2/page?url=...`, `lib/router.ts`), so the build is static files any server can host.
+- **Live progress:** the browser's `EventSource` on `/api/crawls/{id}/events`. It is closed on `finished` and on unmount (a Vitest test with a fake `EventSource` checks both). While any crawl runs, the site list is refreshed every 5 s so "Crawling now" clears by itself.
+- **Pure logic in `src/lib/`, tested with Vitest:** `groupFindings` and `countByStatus`, `formatRelativeTime`, `parseUnifiedDiff` and `sideBySide` (the stored unified diff turned into before/after rows).
+- **Serving:** in development, Vite on :5173 proxies `/api` to :8000. In Compose, a two-stage image (Node builds, nginx serves) on :8080 proxies `/api` to the API, so the browser sees one origin and no CORS is needed. The SSE route has its own nginx block with `proxy_buffering off` (otherwise nginx would hold events back) and a long read timeout.
+- **Charts:** hand-drawn SVG, no chart library. Each shows one series per crawl, with a hover/focus crosshair and tooltip and a "Show table" view of the same numbers.
+- **API addition:** `GET /api/crawls/{id}/dead` lists dead-lettered jobs, shown apart from findings and not counted in health.
+
+**Why:** the dashboard is a thin view over an API that already does the work. Fewer moving parts (no router library, store or chart library) means less to explain and nothing to configure. Hash routing and same-origin proxying avoid server rewrites and CORS.
+
+**Trade-offs:** no client cache, so moving between pages refetches; that's fine for a single user on a local API. The overview fetches trends once per site, which is fine for a handful of sites. Hand-drawn charts have fewer features than a library.
+
+## D26. Visual direction (Phase 10)
+
+**Decision:** inspired by the reference the owner chose: a light monochrome developer tool with a grey sidebar, white page, thin grey borders, and solid dark panels for the key numbers, with dark-header tables and black primary buttons. It is made specific to a website monitor:
+- **Harbour navy** (`#0E1B2B`) instead of generic near-black for panels and buttons ("drift", "watch").
+- **The one bold element:** on the site page the navy health panel is a tank. Water stands at the health level, and its surface traces health over past crawls. The overview rows repeat it as a small waterline.
+- **Status colours** are labelled and never stand alone: new = buoy red, ongoing = amber, fixed = green, and "not rechecked" (unverified) = grey with a *dashed* outline, because it is uncertain. Diffs use −/+ signs as well as tints.
+- **Type:** IBM Plex Sans with tabular numbers; IBM Plex Mono only for URLs and diffs (content that is code-like, not labels). Bundled with the app, no font CDN.
+- **Copy:** plain words a site owner uses ("Broken links", "Hidden from search engines", "Failed on our side"), not internal type names.
+- Dark mode has its own palette steps (a toggle, defaulting to the system setting). Focus rings are visible, reduced motion is respected, and the layout goes down to phone width (the table becomes cards; health comes first).
+
+**Why:** the owner picked the reference. The navy tint, the tank and the dashed "unverified" ring tie it to this product, so it doesn't read as a generic admin template.

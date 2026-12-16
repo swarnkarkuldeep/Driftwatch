@@ -1,5 +1,6 @@
 # `docker compose up` runs everything: Postgres, migrations, the API, a worker
-# (which also schedules crawls) and the fixture site to crawl.
+# (which also schedules crawls), the dashboard on http://localhost:8080 and the
+# fixture site to crawl.
 # `docker compose up -d db` runs only Postgres, for local development and tests.
 
 x-backend: &backend
@@ -49,6 +50,13 @@ services:
       migrate: { condition: service_completed_successfully }
     # Scale out with `docker compose up --scale worker=3`: the queue, rate limits
     # and scheduler are all coordinated through Postgres, so this is safe.
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
 
   fixture:
     <<: *backend

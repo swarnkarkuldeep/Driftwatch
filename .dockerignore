@@ -5,4 +5,5 @@
 .remember
 .superpowers
 docs
-node_modules
+**/node_modules
+**/dist

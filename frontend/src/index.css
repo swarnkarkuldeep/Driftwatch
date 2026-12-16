@@ -1,0 +1,67 @@
+@import "tailwindcss";
+@import "@fontsource/ibm-plex-sans/400.css";
+@import "@fontsource/ibm-plex-sans/500.css";
+@import "@fontsource/ibm-plex-sans/600.css";
+@import "@fontsource/ibm-plex-mono/400.css";
+
+/* Dark mode is chosen (a toggle sets data-theme on <html>), not inferred per component. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* Semantic tokens. Light: white page, grey rail, harbour-navy panels.
+   Dark: its own steps, not an inversion; panels stay the most saturated surface. */
+:root {
+  --paper: #ffffff;
+  --rail: #f2f3f5;
+  --line: #e3e5e9;
+  --text: #0e1b2b;
+  --muted: #5f6877;
+  --harbour: #0e1b2b; /* the dark panels and primary buttons */
+  --harbour-line: #23344b;
+  --on-harbour: #ffffff;
+  --on-harbour-muted: #9aa8bb;
+  --new: #c93b33;
+  --ongoing: #b07610;
+  --fixed: #2b8556;
+  --unverified: #7d8695;
+  --focus: #2f6fd6;
+}
+[data-theme="dark"] {
+  --paper: #0c1521;
+  --rail: #0f1a28;
+  --line: #213047;
+  --text: #e6ebf2;
+  --muted: #95a1b3;
+  --harbour: #15263d;
+  --harbour-line: #2a4060;
+  --on-harbour: #ffffff;
+  --on-harbour-muted: #a5b3c6;
+  --new: #ef6b62;
+  --ongoing: #e0a43a;
+  --fixed: #4fbf85;
+  --unverified: #8d97a8;
+  --focus: #6ea2ff;
+}
+
+@theme inline {
+  --font-sans: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --color-paper: var(--paper);
+  --color-rail: var(--rail);
+  --color-line: var(--line);
+  --color-text: var(--text);
+  --color-muted: var(--muted);
+  --color-harbour: var(--harbour);
+  --color-harbour-line: var(--harbour-line);
+  --color-on-harbour: var(--on-harbour);
+  --color-on-harbour-muted: var(--on-harbour-muted);
+  --color-new: var(--new);
+  --color-ongoing: var(--ongoing);
+  --color-fixed: var(--fixed);
+  --color-unverified: var(--unverified);
+  --color-focus: var(--focus);
+}
+
+html { background: var(--paper); color: var(--text); font-family: var(--font-sans); font-feature-settings: "tnum"; }
+body { margin: 0; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
