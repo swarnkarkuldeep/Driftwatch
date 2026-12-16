@@ -1,6 +1,7 @@
 """The fetcher, against the fixture site (real sockets) and, for failures a local
 server cannot produce (DNS, TLS), httpx.MockTransport."""
 
+import asyncio
 import socket
 import ssl
 
@@ -144,3 +145,31 @@ async def test_client_closed_no_leak(fixture_server):
         pool = c._transport._pool  # private, but it is the thing we want to observe
         assert len(pool.connections) == 1  # kept alive for reuse
     assert len(pool.connections) == 0  # closed with the client
+
+
+async def test_pace_runs_before_each_hop_and_is_not_counted(client, fixture_server):
+    async def pace():  # the worker passes "wait for this domain's next slot"
+        await asyncio.sleep(0.2)
+
+    r = await fetch(client, f"{fixture_server}/redirect/chain/1", pace=pace)
+    async with httpx.AsyncClient() as c:
+        arrivals = (await c.get(f"{fixture_server}/__stats")).json()["requests"]
+    times = [a["t"] for a in arrivals[httpx.URL(fixture_server).netloc.decode()]]
+    assert len(times) == 4  # 3 redirects + /ok
+    assert min(b - a for a, b in zip(times, times[1:])) >= 0.19
+    assert r.elapsed_ms < 400  # the 0.6 s of politeness waits are not the site's slowness
+
+
+async def test_pace_extends_the_deadline(client, fixture_server):
+    async def pace():
+        await asyncio.sleep(0.3)
+
+    # 3 hops x 0.3 s of waiting is longer than the 0.5 s deadline, but waiting for
+    # our own politeness is not the site timing out.
+    r = await fetch(client, f"{fixture_server}/redirect/chain/1", pace=pace, deadline_seconds=0.5)
+    assert (r.error, r.status_code) == (None, 200)
+
+
+async def test_skip_body_never_reads_html(client, fixture_server):
+    r = await fetch(client, f"{fixture_server}/ok", skip_body=True)
+    assert (r.status_code, r.body) == (200, None)

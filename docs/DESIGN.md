@@ -203,7 +203,11 @@ Every rule is idempotent: `normalize(normalize(u)) == normalize(u)` is tested ov
 - A slow response is the earliest sign a server is struggling, often before it starts returning 503. Comparing against the domain's own average, not a fixed threshold, works for fast and slow sites alike.
 - Halving back toward the base (instead of jumping straight back) avoids hammering a server that has only just recovered.
 
-**Trade-offs:** fetching robots.txt is an extra request inside the first job's slot, so once per 24 h one slot carries two requests. A robots.txt change takes up to 24 h to apply. Patterns are matched against the normalized URL, so a pattern written with different percent-encoding may not match. We do not read `Retry-After` yet; the doubling usually exceeds it.
+**Every request takes a slot (added in Phase 5).** A claim reserves a slot for a job's *first* request. A job can send more: an in-job retry, a redirect hop, the GET after a failed HEAD. Each of those calls `wait_for_slot`, which reserves the domain's next slot (possibly in the future) with one atomic `UPDATE` and sleeps until it starts. A robots.txt fetch uses the job's own slot, so the job is then released back to the queue (`release_job`, no attempt counted) and the next slot is pushed a full delay out. Without this, the server saw requests 16 ms apart at a 300 ms delay; `tests/crawl/test_rate_limit_across_workers.py` measures the gaps on the server's side.
+
+**What it guarantees, exactly:** no two slot *reservations* for a domain are closer than its delay (database clock). A request goes out some time after its slot starts: a database round trip, plus however long its event loop is busy. Call that lag L. Then any k consecutive requests span at least k x delay - L. **The lateness never accumulates:** a late request shortens the gap after it and lengthens the gap before it, and the next slot is still a full delay after the last reservation. So while stalls stay under one delay, no delay-long window ever holds three requests. A single gap can be short only if a request stalled. In tests (fixture server in the same process, sharing the GIL) we measured loop stalls of 20-100 ms, and once a gap of 16 ms after a long stall under the full suite. `assert_spaced` in the rate-limit tests checks exactly this guarantee. A strict per-gap guarantee would need a check at send time ("if my slot started more than X ago, give it up and reserve a new one"), and even that leaves the gap between the check and the bytes leaving. A token bucket of size 1 has the same one-request bunching.
+
+**Trade-offs:** after a client stall, the server can see two requests closer than the delay (once, not repeatedly). A robots.txt fetch costs one extra claim per domain per 24 h. A redirect to *another* host waits on the original domain's slot, not the target's. A robots.txt change takes up to 24 h to apply. Patterns are matched against the normalized URL, so a pattern written with different percent-encoding may not match. We do not read `Retry-After` yet; the doubling usually exceeds it.
 
 ## D13. Failure taxonomy: site failures versus infrastructure failures (Phase 4)
 
@@ -221,3 +225,58 @@ Every rule is idempotent: `normalize(normalize(u)) == normalize(u)` is tested ov
 **Infrastructure failures are not here:** a worker that dies or stalls is handled by leases and the reaper (D5, D6), counted in `infra_attempts`. A flaky site can never be dead-lettered, and a URL that crashes workers is never reported as a broken link.
 
 **Why `network` was added:** "connected, then the connection broke" (a reset, a malformed response) is transient, unlike "could not connect at all". The plan's enum had no place for it. Any connect failure that is not DNS or TLS maps to `refused`: from the outside, "refused" and "unreachable" look the same, and both are definitive.
+
+## D14. The worker loop: claim, process with a heartbeat, record atomically (Phase 5)
+
+**Decision:** a worker process (`python -m driftwatch worker`) runs N claim loops and one maintenance task in one `asyncio.TaskGroup`:
+
+```
+claim loop:   claim_job -> execute_job -> repeat   (sleep 100 ms when nothing is claimable)
+execute_job:  task 1: process_job   (robots -> fetch with retries -> parse -> record)
+              task 2: heartbeat     (extend the lease; if it was lost, cancel task 1)
+maintenance:  every min(heartbeat, 5 s): reap expired leases, finish idle crawls
+```
+
+Recording a page is one transaction: `complete_job` (fenced on `worker_id`), the `PageResult` row(s), admission (D10) and insertion of every discovered link, and the domain's response-time update. Only then is the crawl checked for completion (D7).
+
+**Why each part:**
+- **Each loop has its own worker id** (`A-0`, `A-1`, ...). Fencing (D5) compares worker ids; if two loops of one process shared one, a stalled loop could complete the job its sibling re-claimed after the reaper requeued it.
+- **The heartbeat cancels the work when the lease is lost.** A false heartbeat means the reaper has given the job away; finishing it is wasted work that fencing would refuse anyway (`test_lost_lease_cancels_fetch`: a 1.8 s fetch abandoned after 0.6 s, nothing written). The `finally` always stops the heartbeat, so it never outlives its job (Part 2's "who stops this task?").
+- **Everything recorded in one transaction** keeps D7's guarantee: a job is never `done` while its children are invisible, and a fenced-out worker writes neither children nor results.
+- **One bad URL never stops the worker.** An exception in a job is logged and the job left `running`; its lease expires, the reaper requeues it, and after three expiries it is `dead` (D6; `test_poison_url_goes_dead`). This also covers database errors such as a deadlock.
+- **No transaction is held across the network.** Each step opens a short session; fetching and parsing happen between transactions, so a slow site never holds a database connection or a row lock.
+
+**Two locking lessons the tests taught us:**
+- *Deadlock:* inserting a job takes a `FOR KEY SHARE` lock on its domain row (the foreign-key check). The response-time update then locked the row `FOR UPDATE`, which conflicts with `KEY SHARE`, so two workers finishing pages of one domain waited on each other. `FOR NO KEY UPDATE` (what a plain `UPDATE` of non-key columns takes) does not conflict with `KEY SHARE`. Links are also inserted grouped by host in sorted order, so concurrent transactions lock domain rows in the same order.
+- *Lock contention:* existing domain rows are looked up with a plain `SELECT` and only upserted when new, because the upsert locks the row until commit, and claims skip locked domain rows.
+
+**Proof:** `tests/test_crash_recovery.py` kills a real worker process (`Popen.kill()`) while it holds a slow job; another worker reaps its jobs after the lease and finishes the crawl, with exactly one `PageResult` per job. `python -m driftwatch.demos.crash_demo` shows the job table before and after.
+
+**Alternatives:** a thread per job; one long transaction per job (holds a connection for the whole fetch); a process-wide worker id (breaks fencing between loops).
+
+**Trade-offs:** each loop polls when idle (100 ms); with many idle workers that is many small queries (LISTEN/NOTIFY could replace polling). The heartbeat opens a session every few seconds per running job. The database pool (10 + 10 overflow) caps useful concurrency per process at about 15 loops.
+
+## D15. Redirects and the crawl's internal host set (Phase 5)
+
+**Decision:** a crawl's own site is a set of netlocs (`host:port`) stored on the crawl row (`crawls.internal_netlocs`). It starts with the seed's netloc. If the *seed* redirects to another netloc (apex to www, http to https on another port), that netloc is added, in the same transaction that completes the seed job, before any of its links are classified. Only the seed can extend the set.
+
+Within one job, redirects are followed by hand (D13; chains over 2 hops and loops are findings). Where the page content goes:
+- No redirect: to the job's own `PageResult`.
+- Redirect to an internal URL **new to the crawl**: the target is inserted as a job created already `done`, with its own `PageResult` holding the content and links; the source's result keeps the status and the chain. The target is then never fetched again (spec 5.3), and its SEO findings belong to the URL that really has them.
+- Redirect to an internal URL the crawl **already has**: its own job records it; the source keeps only status and chain, and nothing is parsed twice.
+- Redirect to an external URL: status and chain only; external content is never parsed.
+
+**Why:** a moved site (`example.com` -> `www.example.com`) would otherwise crawl one page and call every other link external. Storing the set on the crawl row, not in memory, means every worker in every process classifies links the same way. Inserting redirect targets through the same unique constraint (D4) means "first discovery wins" holds for redirects too.
+
+**Trade-offs:** a target is only known by following the chain, so a page linked directly *and* reached by redirects is requested once per path to it (the fixture's `/ok`: 3 times). Only the seed's redirect extends the set: a site that links to its own www host from deep pages treats it as external. Redirect targets skip admission (they were already fetched), so they can push a crawl a little past `max_pages`.
+
+## D16. External links: checked once, HEAD then GET, never parsed (Phase 5)
+
+**Decision:** a link to a netloc outside the crawl's set becomes a job of kind `external` at its parent's depth (a link check is a leaf, so `max_depth` should not hide it). The dedup constraint (D4) makes it one check per crawl however many pages link to it. The check sends HEAD; if HEAD returns an error status it retries once with GET, without reading the body (`skip_body`). robots.txt is not consulted, but the domain rate limit and our User-Agent still apply, and the GET takes its own slot.
+
+**Why:**
+- HEAD gets the status without downloading the page. Many servers answer HEAD wrongly (405, 404, 403) for pages that work in a browser, so an error from HEAD alone would be a false "broken link". GET confirms (`test_external_links_checked_once_head_then_get`: `/ok` gets one HEAD; `/missing-page` gets HEAD then GET).
+- robots.txt governs crawling. A link check fetches one URL a page of ours points at, the way a browser following the link would, and never follows anything from it (spec 10a item 3).
+- Never parsing external pages keeps the crawl inside the site and makes its size predictable.
+
+**Trade-offs:** a server that rejects both HEAD and plain GET from non-browsers (bot protection) is reported broken. That is a known limitation of every link checker. The finding says what we saw (403, 429), so a person can judge.

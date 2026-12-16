@@ -4,7 +4,7 @@ from sqlalchemy import text
 from driftwatch.db import async_session
 from driftwatch.models import JobKind, JobStatus
 from driftwatch.queue.claim import claim_job
-from driftwatch.queue.lease import NewJob, complete_job, heartbeat, reschedule_job
+from driftwatch.queue.lease import NewJob, complete_job, heartbeat, release_job, reschedule_job
 
 from .helpers import add_jobs, count_jobs, job_row, seed_crawl
 
@@ -140,3 +140,25 @@ async def test_reschedule_refused_for_non_owner():
     job = await _claim("w1")
     async with async_session() as s:
         assert await reschedule_job(s, job.id, "intruder", delay_seconds=1) is False
+
+
+async def test_release_returns_job_to_pending_without_counting_an_attempt():
+    seed = await seed_crawl()
+    await add_jobs(seed, "a.test", 1)
+    job = await _claim("w1")
+    async with async_session() as s:
+        assert await release_job(s, job.id, "w1") is True
+        await s.commit()
+    row = await job_row(job.id)
+    assert row.status == JobStatus.pending
+    assert (row.site_attempts, row.infra_attempts) == (0, 0)
+    assert row.worker_id is None and row.lease_expires_at is None
+    assert (await _claim("w2")).id == job.id  # claimable again at once
+
+
+async def test_release_refused_for_non_owner():
+    seed = await seed_crawl()
+    await add_jobs(seed, "a.test", 1)
+    job = await _claim("w1")
+    async with async_session() as s:
+        assert await release_job(s, job.id, "intruder") is False

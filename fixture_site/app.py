@@ -154,7 +154,21 @@ async def gone(request: Request) -> HTMLResponse:
 async def slow(request: Request) -> HTMLResponse:
     ms = min(int(request.query_params.get("ms", "500")), 30_000)
     await asyncio.sleep(ms / 1000)
-    return HTMLResponse(page("Slow page", f"<p>Answered after {ms} ms.</p>"))
+    # The query is in the title so every variant stays SEO-clean (unique title).
+    return HTMLResponse(page(f"Slow page ({request.url.query or ms})", f"<p>Answered after {ms} ms.</p>"))
+
+
+async def slow_links(request: Request) -> HTMLResponse:
+    # Six distinct slow pages: crash tests need jobs that stay "running" long
+    # enough to kill a worker in the middle of one.
+    hrefs = [f"/slow?ms=1500&n={i}" for i in range(1, 7)]
+    return HTMLResponse(page("Slow links", links(*hrefs)))
+
+
+async def moved(request: Request) -> RedirectResponse:
+    # The whole site moved to another host (like apex -> www): the crawl must
+    # treat the target host as internal (Review Focus 2).
+    return RedirectResponse(request.app.state.external_base + "/", status_code=301)
 
 
 async def base_page(request: Request) -> HTMLResponse:
@@ -303,8 +317,15 @@ async def ratelimited(request: Request) -> HTMLResponse:
     return HTMLResponse(page("Rate-limited page", "<p>Allowed after backing off.</p>"))
 
 
+async def ratelimited_links(request: Request) -> HTMLResponse:
+    """/ratelimited first, then eight fast pages: the back-off and the relax after it,
+    in an order the 429 test can rely on (claims are breadth-first, by id)."""
+    body = links("/ratelimited", *(f"/ok?n={n}" for n in range(1, 9)))
+    return HTMLResponse(page("Rate-limited links", body))
+
+
 async def robots(request: Request) -> PlainTextResponse:
-    lines = ["User-agent: *", "Disallow: /private/"]
+    lines = ["User-agent: *", "Disallow: /" if request.app.state.disallow_all else "Disallow: /private/"]
     delay = request.app.state.crawl_delay
     if delay:
         lines.append(f"Crawl-delay: {delay:g}")
@@ -427,7 +448,9 @@ class RecordArrivals:
 Endpoint = Callable[[Request], Awaitable[Response]]
 
 
-def create_app(crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BASE) -> Starlette:
+def create_app(
+    crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BASE, *, disallow_all: bool = False
+) -> Starlette:
     routes: list[Route] = []
     problems: dict[str, set[str]] = {}
 
@@ -442,6 +465,8 @@ def create_app(crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BAS
     add("/gone", gone)
     add("/slow", slow)
     add("/base/page", base_page)
+    add("/slow-links", slow_links)
+    add("/moved", moved)
     add("/broken-links", broken_links, "broken_internal_links", "broken_external_links")
     add("/redirect/chain/{n:int}", redirect_chain, "redirect_chains")
     add("/redirect/two/{n:int}", redirect_two)
@@ -462,6 +487,7 @@ def create_app(crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BAS
     add("/noise", noise, "noise_only")
     add("/flaky", flaky, "intermittent")
     add("/ratelimited", ratelimited, "politeness_signals")
+    add("/ratelimited-links", ratelimited_links)
     add("/robots.txt", robots)
     add("/private/secret", private, "robots_disallowed")
     add("/file.pdf", pdf, "not_parsed")
@@ -477,6 +503,7 @@ def create_app(crawl_delay: float = 0, external_base: str = DEFAULT_EXTERNAL_BAS
     app = Starlette(routes=routes, middleware=[Middleware(RecordArrivals)])
     app.state.fixture = FixtureState()
     app.state.crawl_delay = crawl_delay
+    app.state.disallow_all = disallow_all
     app.state.external_base = external_base.rstrip("/")
     app.state.problem_routes = problems
     return app

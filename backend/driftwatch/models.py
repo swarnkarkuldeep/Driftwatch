@@ -16,6 +16,7 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -82,6 +83,10 @@ class Crawl(Base):
     # crawl did not see the whole site, so comparison must not treat pages it
     # never reached as fixed (spec 5.9).
     capped: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # Hosts (host:port) counted as this crawl's own site: the seed's, plus the
+    # one the seed redirects to, if different (apex -> www). Links to any other
+    # netloc are external: checked once, never crawled (D15).
+    internal_netlocs: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default=text("'{}'"))
 
 
 class Domain(Base):
@@ -150,4 +155,41 @@ class Job(Base):
     site_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PageResult(Base):
+    """What one fetch found: one row per finished job (D14).
+
+    Written in the same transaction that completes the job, so a fenced-out
+    worker (D5) can never write one. Usually the row's `url` is the job's URL.
+    A redirect whose target was new to the crawl gets two rows: the source
+    (status, chain, no page content) and the target, a job created already
+    `done`, holding the page content (D15). The parsed fields are NULL when
+    nothing was parsed: not HTML, an external link, or a failed fetch.
+    """
+
+    __tablename__ = "page_results"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), unique=True)
+    crawl_id: Mapped[int] = mapped_column(ForeignKey("crawls.id", ondelete="CASCADE"), index=True)
+    url: Mapped[str] = mapped_column(Text)
+    final_url: Mapped[str] = mapped_column(Text)
+    kind: Mapped[JobKind] = mapped_column(_enum(JobKind))
+    outcome: Mapped[str] = mapped_column(String(20))  # ok | intermittent | broken | skipped
+    error: Mapped[str | None] = mapped_column(String(30))  # a FetchError value, or "robots"
+    status_code: Mapped[int | None] = mapped_column(Integer)
+    response_ms: Mapped[float | None] = mapped_column(Float)
+    size_bytes: Mapped[int | None] = mapped_column(Integer)
+    content_type: Mapped[str | None] = mapped_column(Text)
+    chain: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'"))  # [{"url", "status"}]
+
+    title: Mapped[str | None] = mapped_column(Text)
+    meta_description: Mapped[str | None] = mapped_column(Text)
+    h1_count: Mapped[int | None] = mapped_column(Integer)
+    images_missing_alt: Mapped[list | None] = mapped_column(JSONB)
+    robots_meta: Mapped[str | None] = mapped_column(Text)
+    canonical: Mapped[str | None] = mapped_column(Text)
+    links: Mapped[list | None] = mapped_column(JSONB)  # outgoing <a href> targets, normalized
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

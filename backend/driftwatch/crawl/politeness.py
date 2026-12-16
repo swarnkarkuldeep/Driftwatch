@@ -11,10 +11,13 @@ different processes cannot lose each other's updates, and all of them see the
 same delay at their next claim. Nothing is kept in memory.
 """
 
+import asyncio
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from driftwatch.crawl.robots import RobotsRules
+from driftwatch.db import async_session
 
 BACKOFF_FACTOR = 2.0
 MAX_DELAY_SECONDS = 300.0
@@ -41,7 +44,10 @@ _RAISE_TO = text("UPDATE domains SET delay_seconds = greatest(delay_seconds, :ba
 _OBSERVE = text(
     """
     WITH old AS (
-        SELECT id, avg_response_ms, response_samples FROM domains WHERE id = :id FOR UPDATE
+        -- NO KEY UPDATE, not UPDATE: we change no key column, and this mode does not
+        -- conflict with the KEY SHARE lock that inserting a job (its foreign key to
+        -- domains) takes. FOR UPDATE does, which deadlocked two completing workers.
+        SELECT id, avg_response_ms, response_samples FROM domains WHERE id = :id FOR NO KEY UPDATE
     ),
     -- Typed once here: asyncpg cannot infer one type for a parameter used in several places.
     sample AS (SELECT CAST(:ms AS double precision) AS ms, CAST(:w AS double precision) AS w)
@@ -97,3 +103,55 @@ async def observe_response(session: AsyncSession, domain_id: int, elapsed_ms: fl
     else:
         await relax(session, domain_id, base_delay)
     return slow
+
+
+_PUSH = text(
+    """
+    UPDATE domains
+       SET next_allowed_fetch_at = greatest(next_allowed_fetch_at,
+                                            clock_timestamp() + make_interval(secs => :seconds))
+     WHERE id = :id
+    """
+)
+
+
+async def push_next_slot(session: AsyncSession, domain_id: int, seconds: float) -> None:
+    """Make the domain's next slot at least `seconds` from now (never earlier than it was).
+
+    Used after a request that did not go through a claim, such as a robots.txt
+    fetch, so the next request still waits a full delay after it.
+    """
+    await session.execute(_PUSH, {"id": domain_id, "seconds": seconds})
+
+
+# Reserve the next slot for this domain, which may be in the future: move
+# next_allowed_fetch_at one delay past max(now, next_allowed_fetch_at). The row
+# lock serializes concurrent reservations, so each gets its own slot. Returns
+# how long until the reserved slot starts.
+_RESERVE_SLOT = text(
+    """
+    UPDATE domains
+       SET next_allowed_fetch_at = greatest(next_allowed_fetch_at, clock_timestamp())
+                                   + make_interval(secs => delay_seconds)
+     WHERE id = :id
+    RETURNING greatest(extract(epoch FROM next_allowed_fetch_at - clock_timestamp()) - delay_seconds, 0)
+              AS wait_seconds
+    """
+)
+
+
+async def wait_for_slot(domain_id: int) -> float:
+    """Reserve this domain's next request slot and sleep until it starts. Returns the wait.
+
+    A claim reserves a slot for a job's first request (D3). A job can send more:
+    an in-job retry, a redirect hop, the GET after a failed HEAD. Each of those
+    must take a slot too, or it could land right after another worker's request
+    and break the rate limit. Owns its transaction: the reservation is committed
+    *before* sleeping, so the row lock is not held while we wait.
+    """
+    async with async_session() as session:
+        wait = (await session.execute(_RESERVE_SLOT, {"id": domain_id})).scalar_one()
+        await session.commit()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    return wait

@@ -1,9 +1,19 @@
 """Per-domain politeness (D12): the delay grows when the site pushes back and
 relaxes toward its base when it is healthy. All state is in the domains row."""
 
+import time
+
 from sqlalchemy import select, text
 
-from driftwatch.crawl.politeness import apply_backoff, base_delay, observe_response, relax, set_delay_from_robots
+from driftwatch.crawl.politeness import (
+    apply_backoff,
+    base_delay,
+    observe_response,
+    push_next_slot,
+    relax,
+    set_delay_from_robots,
+    wait_for_slot,
+)
 from driftwatch.crawl.robots import RobotsRules
 from driftwatch.models import Domain
 from tests.queue.helpers import seed_crawl
@@ -96,3 +106,48 @@ async def test_normal_response_relaxes(session):
     domain_id = await new_domain(session, delay=4.0)
     assert not await observe_response(session, domain_id, 100, base_delay=1.0)
     assert (await domain(session, domain_id)).delay_seconds == 2.0
+
+
+async def test_push_next_slot_never_pulls_it_earlier(session):
+    domain_id = await new_domain(session, delay=1.0)
+
+    async def wait() -> float:
+        return (
+            await session.execute(
+                text("SELECT extract(epoch FROM next_allowed_fetch_at - clock_timestamp()) FROM domains WHERE id = :id"),
+                {"id": domain_id},
+            )
+        ).scalar_one()
+
+    await push_next_slot(session, domain_id, 2.0)
+    assert 1.5 < await wait() <= 2.0
+    await push_next_slot(session, domain_id, 0.5)  # already later: unchanged
+    assert await wait() > 1.0
+
+
+async def test_wait_for_slot_spaces_requests_that_skip_the_claim(session):
+    # Retries, redirect hops and HEAD->GET are extra requests inside one job:
+    # each reserves the domain's next slot, as a claim would, then waits for it.
+    domain_id = await new_domain(session, delay=0.4)
+    started = time.monotonic()
+    await wait_for_slot(domain_id)
+    await wait_for_slot(domain_id)
+    await wait_for_slot(domain_id)
+    assert time.monotonic() - started >= 0.75  # at least two full delays between three requests
+
+
+async def test_concurrent_waiters_get_distinct_slots(session):
+    import asyncio
+
+    domain_id = await new_domain(session, delay=0.3)
+    starts = []
+
+    async def one():
+        await wait_for_slot(domain_id)
+        starts.append(time.monotonic())
+
+    await asyncio.gather(*(one() for _ in range(4)))
+    starts.sort()
+    # Slots are 0.3 s apart by the database clock; each waiter starts sleeping after its
+    # own commit round trip and may wake a Windows timer tick late, so allow 50 ms (D12).
+    assert min(b - a for a, b in zip(starts, starts[1:])) >= 0.25

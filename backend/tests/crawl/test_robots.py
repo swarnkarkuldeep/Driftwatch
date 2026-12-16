@@ -171,3 +171,13 @@ async def test_5xx_then_success_uses_real_rules(session):
             await load_rules(session, client, seed.domain_ids["m.test"], "http://m.test", Settings())
         r = await load_rules(session, client, seed.domain_ids["m.test"], "http://m.test", Settings())
     assert not r.allowed("/x")
+
+
+async def test_from_network_only_when_actually_fetched(session, fixture_server):
+    # The worker needs to know: a fresh fetch used a request in this job's slot.
+    seed = await seed_crawl("fixture.test")
+    domain_id = seed.domain_ids["fixture.test"]
+    async with httpx.AsyncClient() as client:
+        first = await load_rules(session, client, domain_id, fixture_server, Settings())
+        second = await load_rules(session, client, domain_id, fixture_server, Settings())
+    assert first.from_network and not second.from_network

@@ -21,11 +21,20 @@ def extract_links(html: str, base_url: str) -> list[str]:
     Lexbor parses HTML the way browsers do, so malformed markup still yields
     its links instead of raising.
     """
-    tree = LexborHTMLParser(html)
-    base = tree.css_first("base[href]")
-    if base is not None:
-        base_url = urljoin(base_url, (base.attributes.get("href") or "").strip())
+    return links_from_tree(LexborHTMLParser(html), base_url)
 
+
+def effective_base(tree: LexborHTMLParser, base_url: str) -> str:
+    """The URL relative links resolve against: the first `<base href>`, else the page URL."""
+    base = tree.css_first("base[href]")
+    if base is None:
+        return base_url
+    return urljoin(base_url, (base.attributes.get("href") or "").strip())
+
+
+def links_from_tree(tree: LexborHTMLParser, base_url: str) -> list[str]:
+    """`extract_links` on an already-parsed document (the page parser reuses its tree)."""
+    base_url = effective_base(tree, base_url)
     seen: dict[str, None] = {}  # a dict keeps first-seen order
     for anchor in tree.css("a[href]"):
         href = (anchor.attributes.get("href") or "").strip()

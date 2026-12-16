@@ -36,6 +36,9 @@ class _Rule:
 class RobotsRules:
     rules: list[_Rule] = field(default_factory=list)
     crawl_delay: float | None = None
+    # True when load_rules just fetched robots.txt over the network (not from the
+    # cache): that request used the job's domain slot.
+    from_network: bool = False
 
     @classmethod
     def allow_all(cls) -> "RobotsRules":
@@ -163,4 +166,6 @@ async def load_rules(
     body = result.body.decode("utf-8", errors="replace") if ok and result.body is not None else ""
     await session.execute(_STORE, {"id": domain_id, "body": body, "status": result.status_code})
     await session.commit()
-    return RobotsRules.parse(body, settings.user_agent)
+    rules = RobotsRules.parse(body, settings.user_agent)
+    rules.from_network = True
+    return rules

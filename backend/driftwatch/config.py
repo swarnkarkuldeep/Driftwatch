@@ -12,8 +12,9 @@ class Settings(BaseSettings):
     # Queue lease: a claimed job is "owned" until lease_expires_at. The worker
     # extends it every heartbeat_seconds; if it dies, the lease runs out and the
     # reaper gives the job to someone else.
-    lease_seconds: int = 120
-    heartbeat_seconds: int = 15
+    # Floats so tests can use sub-second leases; production values are whole seconds.
+    lease_seconds: float = 120
+    heartbeat_seconds: float = 15
     max_infra_attempts: int = 3
 
     # Fetching: one attempt is bounded by fetch_timeout_seconds; site failures
@@ -23,6 +24,11 @@ class Settings(BaseSettings):
     retry_backoff_base_seconds: float = 1
 
     user_agent: str = "Driftwatch/0.1 (website monitor; student project)"
+    max_body_bytes: int = 5_000_000  # HTML bodies past this are not read or parsed
+
+    # Politeness (DESIGN D12): the minimum gap between two requests to one
+    # domain. robots.txt Crawl-delay can raise it, never lower it.
+    default_domain_delay: float = 1.0
 
     # Crawl-trap limits (DESIGN D10). Each bounds how many URLs one crawl can
     # generate, whatever the site does.

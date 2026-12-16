@@ -115,3 +115,24 @@ async def reschedule_job(
         _RESCHEDULE, {"job_id": job_id, "worker_id": worker_id, "delay_seconds": delay_seconds}
     )
     return result.rowcount == 1
+
+
+_RELEASE = text(
+    """
+    UPDATE jobs
+       SET status = 'pending', worker_id = NULL, lease_expires_at = NULL,
+           available_at = clock_timestamp()
+     WHERE id = :job_id AND status = 'running' AND worker_id = :worker_id
+    """
+)
+
+
+async def release_job(session: AsyncSession, job_id: int, worker_id: str) -> bool:
+    """Hand a job back to the queue untouched: pending again, no attempt counted.
+
+    For when the worker spent the job's domain slot on something else (fetching
+    robots.txt) and must not send a second request in the same slot. The job is
+    claimable at once, but only gets a request through at the domain's next slot.
+    """
+    result = await session.execute(_RELEASE, {"job_id": job_id, "worker_id": worker_id})
+    return result.rowcount == 1

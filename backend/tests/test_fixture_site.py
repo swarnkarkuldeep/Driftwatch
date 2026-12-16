@@ -174,3 +174,33 @@ async def test_latin1_page_is_not_utf8(client):
     assert "iso-8859-1" in r.headers["content-type"].lower()
     with pytest.raises(UnicodeDecodeError):
         r.content.decode("utf-8")
+
+
+# --- extras for the worker tests (Phase 5) -----------------------------------
+
+
+async def test_moved_redirects_to_the_external_site(client, external_server):
+    r = await client.get("/moved")
+    assert r.status_code == 301
+    assert r.headers["location"] == f"{external_server}/"
+
+
+async def test_disallow_all_variant():
+    transport = httpx.ASGITransport(app=create_app(disallow_all=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://fixture") as c:
+        body = (await c.get("/robots.txt")).text
+    assert "Disallow: /\n" in body
+
+
+async def test_slow_links_page_links_distinct_slow_pages(client):
+    html = (await client.get("/slow-links")).text
+    hrefs = re.findall(r'href="(/slow[^"]*)"', html)
+    assert len(hrefs) == len(set(hrefs)) == 6
+    assert all("ms=1500" in h for h in hrefs)
+
+
+async def test_ratelimited_links_lists_ratelimited_first(fixture_server):
+    async with httpx.AsyncClient() as c:
+        html = (await c.get(f"{fixture_server}/ratelimited-links")).text
+    hrefs = re.findall(r'href="([^"]+)"', html)
+    assert hrefs == ["/ratelimited", *(f"/ok?n={n}" for n in range(1, 9))]
