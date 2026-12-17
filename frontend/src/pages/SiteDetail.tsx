@@ -53,7 +53,7 @@ export function SiteDetail({ site, reloadSites }: { site: SiteOverview; reloadSi
         <div className="mb-6"><LiveCrawl crawlId={site.running_crawl_id} onFinished={() => { setCrawlId(undefined); reloadSites(); }} /></div>
       )}
 
-      <div className="grid gap-6 lg:grid-cols-[1fr_22rem]">
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
         <div className="flex min-w-0 flex-col gap-6">
           <Panel className="p-5 sm:p-6">
             <div className="mb-5 flex flex-wrap items-center justify-between gap-3">

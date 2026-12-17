@@ -20,7 +20,7 @@ export function PageDetail({ siteId, siteName, url }: { siteId: number; siteName
 
       {page.error ? <Notice>{page.error.message}</Notice> : !page.data ? <p className="text-sm text-muted">Loading…</p> : (
         <div className="flex flex-col gap-6">
-          <div className="grid gap-6 lg:grid-cols-[1fr_22rem]">
+          <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_22rem]">
             <Panel className="p-5 sm:p-6">
               <LineChart title="Response time per crawl" unit=" ms"
                 points={page.data.timings.map((t) => ({ label: formatDate(t.started_at), value: t.response_ms }))} />

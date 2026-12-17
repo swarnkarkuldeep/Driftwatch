@@ -56,13 +56,13 @@ export function Shell({ route, sites, apiUp, actions, children }: {
   );
 
   return (
-    <div className="min-h-screen lg:grid lg:grid-cols-[15rem_1fr]">
+    <div className="min-h-screen lg:grid lg:grid-cols-[15rem_minmax(0,1fr)]">
       <aside className="hidden border-r border-line bg-rail lg:flex lg:flex-col lg:sticky lg:top-0 lg:h-screen">
         <div className="flex h-16 items-center border-b border-line px-5"><Wordmark /></div>
         <div className="flex-1 overflow-y-auto p-3">{nav}</div>
       </aside>
 
-      <div className="flex min-h-screen flex-col">
+      <div className="flex min-h-screen min-w-0 flex-col">
         <header className="sticky top-0 z-10 flex h-16 items-center gap-3 border-b border-line bg-paper/90 px-4 backdrop-blur sm:px-8">
           <button type="button" className="lg:hidden" onClick={() => setMenuOpen(!menuOpen)} aria-expanded={menuOpen} aria-label="Sites menu">
             <Icon name={menuOpen ? "close" : "menu"} />

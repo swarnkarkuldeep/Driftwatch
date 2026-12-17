@@ -42,7 +42,7 @@ export function Overview({ sites, reload }: { sites: SiteOverview[]; reload: () 
 
   return (
     <>
-      <div className="mb-8 grid gap-4 lg:grid-cols-[1fr_27rem]">
+      <div className="mb-8 grid gap-4 lg:grid-cols-[minmax(0,1fr)_27rem]">
         <div>
           <h1 className="m-0 text-3xl font-semibold tracking-tight">Sites</h1>
           <p className="mt-2 max-w-prose text-muted">
@@ -59,42 +59,43 @@ export function Overview({ sites, reload }: { sites: SiteOverview[]; reload: () 
       {error && <div className="mb-4"><Notice>{error}</Notice></div>}
 
       {/* Wide screens: a table with a dark header row. */}
-      <div className="hidden overflow-hidden rounded-2xl border border-line md:block">
+      <div className="hidden overflow-x-auto rounded-2xl border border-line md:block">
         <table className="w-full text-sm">
           <thead className="bg-harbour text-left text-on-harbour-muted">
             <tr>
-              <th className="px-5 py-3 font-normal">Site</th>
-              <th className="px-5 py-3 font-normal">Health</th>
-              <th className="px-5 py-3 font-normal">Last crawl</th>
-              <th className="px-5 py-3 font-normal">New problems</th>
-              <th className="px-5 py-3 font-normal">Schedule</th>
-              <th className="px-5 py-3 font-normal"><span className="sr-only">Actions</span></th>
+              <th className="px-3 py-3 font-normal xl:px-5">Site</th>
+              <th className="px-3 py-3 font-normal xl:px-5">Health</th>
+              <th className="px-3 py-3 font-normal xl:px-5">Last crawl</th>
+              <th className="px-3 py-3 font-normal xl:px-5">New problems</th>
+              <th className="hidden px-3 py-3 font-normal xl:table-cell xl:px-5">Schedule</th>
+              <th className="px-3 py-3 font-normal xl:px-5"><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody>
             {sites.map((s) => (
               <tr key={s.id} className="border-t border-line">
-                <td className="px-5 py-4">
+                <td className="px-3 py-4 xl:px-5">
                   <a href={hrefs.site(s.id)} className="font-medium hover:underline">{s.name}</a>
-                  <div className="font-mono text-xs text-muted">{s.url}</div>
+                  <div className="font-mono text-xs break-all text-muted">{s.url}</div>
                 </td>
-                <td className="px-5 py-4">
+                <td className="px-3 py-4 xl:px-5">
                   <div className="flex items-center gap-3">
                     <span className="w-8 text-lg font-medium">{s.health_score ?? "–"}</span>
-                    <Waterline scores={(trends.data?.get(s.id) ?? []).map((t) => t.health_score)} height={28} className="h-7 w-24 text-text" />
+                    <Waterline scores={(trends.data?.get(s.id) ?? []).map((t) => t.health_score)} height={28} className="hidden h-7 w-24 text-text xl:block" />
                   </div>
                 </td>
-                <td className="px-5 py-4 text-muted">
+                <td className="px-3 py-4 xl:px-5 text-muted">
                   {s.running_crawl_id !== null ? <span className="flex items-center gap-1.5 text-text"><span className="size-2 animate-pulse rounded-full bg-fixed" /> Crawling now</span>
                     : s.last_crawl ? formatRelativeTime(s.last_crawl.started_at) : "Never"}
                 </td>
-                <td className="px-5 py-4">{s.new_issues > 0 ? <span className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-new" />{s.new_issues}</span> : <span className="text-muted">None</span>}</td>
-                <td className="px-5 py-4 text-muted">{s.enabled ? formatInterval(s.interval_hours) : "Paused"}</td>
-                <td className="px-5 py-4">
+                <td className="px-3 py-4 xl:px-5">{s.new_issues > 0 ? <span className="flex items-center gap-1.5"><span className="size-2 rounded-full bg-new" />{s.new_issues}</span> : <span className="text-muted">None</span>}</td>
+                <td className="hidden px-5 py-4 text-muted xl:table-cell">{s.enabled ? formatInterval(s.interval_hours) : "Paused"}</td>
+                <td className="px-3 py-4 xl:px-5">
                   <div className="flex justify-end gap-2">
-                    <Button icon="refresh" onClick={() => crawlNow(s)} disabled={busy === s.id || s.running_crawl_id !== null}>Crawl now</Button>
-                    <Button icon="edit" onClick={() => setEditing(s)} aria-label={`Edit ${s.name}`} />
-                    <Button icon="trash" onClick={() => setRemoving(s)} aria-label={`Delete ${s.name}`} />
+                    <Button icon="refresh" onClick={() => crawlNow(s)} disabled={busy === s.id || s.running_crawl_id !== null}
+                      aria-label={`Crawl ${s.name} now`} title="Crawl now"><span className="hidden xl:inline">Crawl now</span></Button>
+                    <Button icon="edit" onClick={() => setEditing(s)} aria-label={`Edit ${s.name}`} title="Edit" />
+                    <Button icon="trash" onClick={() => setRemoving(s)} aria-label={`Delete ${s.name}`} title="Delete" />
                   </div>
                 </td>
               </tr>
